@@ -13,6 +13,7 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 import wave
 from collections import deque
@@ -38,6 +39,8 @@ SAMPLE_WIDTH = 2  # 16-bit s16le
 FRAME_MS = 30
 FRAME_BYTES = int(SAMPLE_RATE * SAMPLE_WIDTH * FRAME_MS / 1000)  # 960 bytes
 ACOUSTIC_WAKE_PROVIDERS = ("openwakeword", "sherpa_kws", "livekit_kws")
+PAPLAY_CLIENT_NAME = "rebot-agent"
+PAPLAY_STREAM_NAME = "rebot-agent-playback"
 
 
 def _c_env() -> dict[str, str]:
@@ -172,6 +175,65 @@ def list_audio_devices() -> dict[str, Any]:
     }
 
 
+def _unquote_pactl_value(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        return val[1:-1]
+    return val
+
+
+def _parse_pactl_sink_inputs(raw: str) -> list[dict[str, Any]]:
+    """Parse `pactl list sink-inputs` output into structured playback stream descriptors."""
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        s = line.strip()
+        m_header = re.match(r"^Sink Input #(\d+)$", s)
+        if m_header:
+            if cur is not None:
+                entries.append(cur)
+            cur = {
+                "id": int(m_header.group(1)),
+                "sink": "",
+                "corked": False,
+                "muted": False,
+                "application_name": "",
+                "media_name": "",
+                "pid": None,
+            }
+            continue
+        if cur is None:
+            continue
+        if s.startswith("Sink:"):
+            cur["sink"] = s.split("Sink:", 1)[1].strip()
+        elif s.startswith("Corked:"):
+            cur["corked"] = s.split("Corked:", 1)[1].strip().lower() == "yes"
+        elif s.startswith("Mute:"):
+            cur["muted"] = s.split("Mute:", 1)[1].strip().lower() == "yes"
+        elif s.startswith("application.name ="):
+            cur["application_name"] = _unquote_pactl_value(s.split("=", 1)[1])
+        elif s.startswith("media.name ="):
+            cur["media_name"] = _unquote_pactl_value(s.split("=", 1)[1])
+        elif s.startswith("application.process.id ="):
+            pid_str = _unquote_pactl_value(s.split("=", 1)[1])
+            if pid_str.isdigit():
+                cur["pid"] = int(pid_str)
+    if cur is not None:
+        entries.append(cur)
+    return entries
+
+
+def _is_own_sink_input(entry: dict[str, Any], *, own_pids: set[int]) -> bool:
+    app_name = str(entry.get("application_name") or "").strip().lower()
+    media_name = str(entry.get("media_name") or "").strip().lower()
+    pid = entry.get("pid")
+    return (
+        app_name == PAPLAY_CLIENT_NAME
+        or media_name == PAPLAY_STREAM_NAME
+        or (isinstance(pid, int) and pid in own_pids)
+    )
+
+
 def _parse_pcm_rate(mime_type: str, default: int = 24000) -> int:
     match = re.search(r"rate\s*=\s*(\d+)", mime_type, flags=re.IGNORECASE)
     return int(match.group(1)) if match else default
@@ -200,6 +262,8 @@ class StreamingAudioPlayer:
             raise RuntimeError("未找到系统播放工具 paplay（pulseaudio-utils）。")
         cmd = [
             "paplay",
+            f"--client-name={PAPLAY_CLIENT_NAME}",
+            f"--stream-name={PAPLAY_STREAM_NAME}",
             f"--volume={round(65536 * self._volume_percent / 100)}",
             "--latency-msec=40",
             "--raw",
@@ -225,6 +289,8 @@ class StreamingAudioPlayer:
             raise RuntimeError("播放流式 MP3 需要系统工具 ffmpeg。")
         play_cmd = [
             "paplay",
+            f"--client-name={PAPLAY_CLIENT_NAME}",
+            f"--stream-name={PAPLAY_STREAM_NAME}",
             f"--volume={round(65536 * self._volume_percent / 100)}",
             "--latency-msec=40",
             "--raw",
@@ -398,6 +464,8 @@ class HardwareAudioController:
         self._last_wake_doa_deg: int | None = None
         self._last_wake_reply: str = ""
         self._keep_awake_for_teaching: bool = False
+        self._external_audio_lock = threading.Lock()
+        self._muted_external_sink_inputs: set[int] = set()
         self._wake_reply_cache: dict[tuple[str, str, str, str, str], tuple[bytes, str]] = {}
         self._wake_reply_lock: asyncio.Lock | None = None
         self._teach_event_unsubs: list[Any] = [
@@ -562,6 +630,8 @@ class HardwareAudioController:
                 "last_wake_at": self._last_wake_at,
                 "last_wake_doa_deg": self._last_wake_doa_deg,
                 "last_wake_reply": self._last_wake_reply,
+                "external_audio_muted": bool(self._muted_external_sink_inputs),
+                "muted_external_streams": len(self._muted_external_sink_inputs),
             },
             "updated_at": self._updated_at,
         }
@@ -655,6 +725,88 @@ class HardwareAudioController:
         pcm = extract_channel_pcm16(raw_pcm, extract_target) if capture_channels == 2 else raw_pcm
         return pcm_to_wav_bytes(pcm)
 
+    def _own_playback_pids(self) -> set[int]:
+        pids: set[int] = {os.getpid()}
+        if self._play_proc is not None and self._play_proc.pid:
+            pids.add(self._play_proc.pid)
+        if self._stream_player is not None:
+            sp_proc = getattr(self._stream_player, "_play_proc", None)
+            if sp_proc is not None and getattr(sp_proc, "pid", None):
+                pids.add(int(sp_proc.pid))
+        return pids
+
+    def mute_external_playback(self) -> list[int]:
+        """Mute active external PipeWire/PulseAudio playback streams on wake barge-in."""
+        if shutil.which("pactl") is None:
+            return []
+        try:
+            raw = subprocess.check_output(
+                ["pactl", "list", "sink-inputs"],
+                env=_c_env(),
+                text=True,
+                timeout=2.0,
+            )
+        except Exception as exc:
+            logger.debug("pactl list sink-inputs failed: %s", exc)
+            return []
+
+        own_pids = self._own_playback_pids()
+        newly_muted: list[int] = []
+        for entry in _parse_pactl_sink_inputs(raw):
+            if _is_own_sink_input(entry, own_pids=own_pids):
+                continue
+            if entry.get("muted") or entry.get("corked"):
+                continue
+            sink_input_id = int(entry["id"])
+            try:
+                res = subprocess.run(
+                    ["pactl", "set-sink-input-mute", str(sink_input_id), "1"],
+                    env=_c_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    newly_muted.append(sink_input_id)
+            except Exception as exc:
+                logger.debug("Failed to mute external sink-input %d: %s", sink_input_id, exc)
+
+        if newly_muted:
+            with self._external_audio_lock:
+                self._muted_external_sink_inputs.update(newly_muted)
+            logger.info("Muted %d external playback stream(s) on wake barge-in: %s", len(newly_muted), newly_muted)
+        return newly_muted
+
+    def restore_external_playback(self) -> list[int]:
+        """Unmute any external playback streams previously muted by wake barge-in."""
+        with self._external_audio_lock:
+            if not self._muted_external_sink_inputs:
+                return []
+            to_restore = sorted(self._muted_external_sink_inputs)
+            self._muted_external_sink_inputs.clear()
+
+        if shutil.which("pactl") is None:
+            return []
+        restored: list[int] = []
+        for sink_input_id in to_restore:
+            try:
+                res = subprocess.run(
+                    ["pactl", "set-sink-input-mute", str(sink_input_id), "0"],
+                    env=_c_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    restored.append(sink_input_id)
+            except Exception as exc:
+                logger.debug("Failed to restore external sink-input %d: %s", sink_input_id, exc)
+        if restored:
+            logger.info("Restored %d external playback stream(s): %s", len(restored), restored)
+        return restored
+
     def stop_playback(self) -> bool:
         """Immediately halt any active speaker playback (used by Barge-in & stop)."""
         stopped = False
@@ -680,7 +832,13 @@ class HardwareAudioController:
         out_dev = output_device
         if not out_dev or out_dev == "auto":
             _, out_dev = self.resolve_devices("auto", output_device)
-        cmd = ["paplay", f"--volume={round(65536 * volume_percent / 100)}", "--latency-msec=60"]
+        cmd = [
+            "paplay",
+            f"--client-name={PAPLAY_CLIENT_NAME}",
+            f"--stream-name={PAPLAY_STREAM_NAME}",
+            f"--volume={round(65536 * volume_percent / 100)}",
+            "--latency-msec=60",
+        ]
         if out_dev:
             cmd.append(f"--device={out_dev}")
 
@@ -794,6 +952,7 @@ class HardwareAudioController:
                 await self._listen_task
             self._listen_task = None
         self._record_proc = None
+        await asyncio.to_thread(self.restore_external_playback)
         self._current_rms = 0.0
         self._current_vad_prob = 0.0
         self._peak_vad_prob = 0.0
@@ -1656,10 +1815,13 @@ class HardwareAudioController:
                                 self._last_wake_at = time.time()
                                 wake_doa: int | None = None
                                 self._last_wake_doa_deg = None
-                                if playing and cfg.barge_in_enabled:
-                                    if hasattr(voice_pipeline, "interrupt_tts"):
-                                        voice_pipeline.interrupt_tts()
-                                    self.stop_playback()
+                                muted_external: list[int] = []
+                                if cfg.barge_in_enabled:
+                                    if playing:
+                                        if hasattr(voice_pipeline, "interrupt_tts"):
+                                            voice_pipeline.interrupt_tts()
+                                        self.stop_playback()
+                                    muted_external = await asyncio.to_thread(self.mute_external_playback)
                                 # Start command capture fresh right after the wake phrase
                                 if live_stt is not None:
                                     await abort_live_stt()
@@ -1682,6 +1844,7 @@ class HardwareAudioController:
                                         "threshold": match.threshold,
                                         "doa_deg": wake_doa,
                                         "reply_text": reply_text if cfg.wake_word_reply_enabled else "",
+                                        "muted_external_streams": muted_external,
                                         "session_id": session_id,
                                     },
                                     source=cfg.wake_word_provider,
@@ -1719,8 +1882,11 @@ class HardwareAudioController:
                             if self._awake_until_mono > 0.0:
                                 self._awake_until_mono = 0.0
                             reset_vad_stream(vad_provider)
-                            if not has_active_turn() and self._state != "awaiting_wake":
-                                self._set_state("awaiting_wake")
+                            if not has_active_turn():
+                                if self._muted_external_sink_inputs:
+                                    await asyncio.to_thread(self.restore_external_playback)
+                                if self._state != "awaiting_wake":
+                                    self._set_state("awaiting_wake")
                             continue
                 else:
                     loaded_wake_provider = None
@@ -1893,6 +2059,7 @@ class HardwareAudioController:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await bg_task
             self.stop_playback()
+            await asyncio.to_thread(self.restore_external_playback)
             if self._record_proc is not None and self._record_proc.returncode is None:
                 with contextlib.suppress(Exception):
                     self._record_proc.terminate()
