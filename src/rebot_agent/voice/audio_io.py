@@ -1940,12 +1940,13 @@ class HardwareAudioController:
                     last_doa_log_mono = time.monotonic()
                     st_d = processor_6ch.last_step
                     logger.info(
-                        "[6ch DOA] azi=%.1f° mse=%.3f ch1_rms=%.1f kws_rms=%.1f steer=%s",
+                        "[6ch DOA] azi=%.1f° mse=%.3f ch1_rms=%.1f kws_rms=%.1f ref_rms=%.1f playing=%s",
                         st_d.adjusted_azi_deg,
                         st_d.mse,
                         rms,
                         kws_rms,
-                        None if processor_6ch.last_reading is None else processor_6ch.last_reading.doa_deg,
+                        res6.ref_rms if ch_mode == "6ch" and processor_6ch is not None else 0.0,
+                        playing,
                     )
 
                 threshold = max(80.0, float(cfg.vad_rms_threshold))
@@ -2163,15 +2164,19 @@ class HardwareAudioController:
                         cfg.barge_in_enabled
                         and (not use_oww or time.monotonic() < self._awake_until_mono)
                     )
+                    use_doa_barge = (
+                        ch_mode == "6ch"
+                        and processor_6ch is not None
+                        and bool(getattr(cfg, "doa_barge_in_enabled", True))
+                    )
                     doa_barge_triggered = False
                     doa_barge_info: tuple[float | None, float, float] = (None, 1.0, 360.0)
                     doa_barge_frames = max(1, int(getattr(cfg, "doa_barge_in_frames", 3)))
-                    if (
-                        allow_barge
-                        and ch_mode == "6ch"
-                        and processor_6ch is not None
-                        and bool(getattr(cfg, "doa_barge_in_enabled", True))
-                    ):
+                    if allow_barge and use_doa_barge:
+                        # In 6ch DOA-barge-in mode, rely exclusively on 4-layer guarded IPDnet2 DOA
+                        # (mono Silero VAD on AGC-boosted CH1 cannot distinguish residual TTS echo
+                        # from user speech and would cause self-interruption).
+                        reset_vad_stream(vad_provider)
                         grace_sec = float(getattr(cfg, "doa_barge_in_grace_sec", 0.40))
                         min_kws_rms = float(getattr(cfg, "doa_barge_in_min_kws_rms", 80.0))
                         max_mse = float(getattr(cfg, "doa_barge_in_mse_threshold", 0.15))
@@ -2187,7 +2192,7 @@ class HardwareAudioController:
                                 doa_barge_info = (mean_deg, max_mse_c, spread_c)
 
                     is_barge_speech = False
-                    if allow_barge and not doa_barge_triggered:
+                    if allow_barge and not use_doa_barge:
                         if use_silero and vad_provider is not None:
                             barge_prob = await eval_silero_prob(vad_provider, frame)
                             if barge_prob is not None:
@@ -2204,6 +2209,12 @@ class HardwareAudioController:
                         if not doa_barge_triggered:
                             onset_hits += 1
                         if doa_barge_triggered or onset_hits >= 3:
+                            if not doa_barge_triggered:
+                                logger.info(
+                                    "Mono VAD/RMS barge-in triggered (ch1_rms=%.1f, vad_prob=%.3f)",
+                                    rms,
+                                    self._current_vad_prob,
+                                )
                             if hasattr(voice_pipeline, "interrupt_tts"):
                                 voice_pipeline.interrupt_tts()
                             self.stop_playback()
