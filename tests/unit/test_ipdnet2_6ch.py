@@ -550,3 +550,148 @@ async def test_empty_stt_and_short_glitch_do_not_set_error_banner(monkeypatch) -
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await loop_task
+
+
+@pytest.mark.asyncio
+async def test_awake_window_never_expires_during_llm_thinking_before_tts_barge_in(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Regression test: if STT+LLM thinking runs past awake_until_mono, `_awake_until_mono` MUST stay
+    alive so DOA barge-in works during the subsequent TTS reply and KWS does not re-arm and play chime.
+    """
+    reader = asyncio.StreamReader()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = reader
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    kws_provider = LiveKitKwsWakeWordProvider(
+        models=["hello_moss"],
+        threshold=0.30,
+        cooldown_sec=0.2,
+        models_dir=tmp_path,
+        session_factory=lambda _spec, **_kw: _FakeLiveKitSession(trigger_rms=0.13, high_score=0.90),
+    )
+
+    llm_started = asyncio.Event()
+    allow_llm_finish = asyncio.Event()
+    reply_started = asyncio.Event()
+    tts_cancel_gate = asyncio.Event()
+    barge_interrupted = False
+
+    async def fake_turn(_runtime, *, audio_bytes, **kwargs):
+        llm_started.set()
+        await asyncio.wait_for(allow_llm_finish.wait(), timeout=3.0)
+        kwargs["on_reply"]("讲个长故事", "从前...")
+        return {
+            "woken": True,
+            "transcript": "讲个长故事",
+            "reply": "从前...",
+            "tts_chunks": [{"audio_b64": "", "mime_type": "audio/wav"}],
+        }
+
+    def fake_interrupt() -> None:
+        nonlocal barge_interrupted
+        barge_interrupted = True
+        tts_cancel_gate.set()
+
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=True,
+        wake_word_provider="livekit_kws",
+        livekit_kws_threshold=0.30,
+        wake_word_session_timeout_sec=2.0,
+        wake_word_reply_enabled=False,
+        audio_input_channel="6ch",
+        doa_enabled=True,
+        doa_provider="ipdnet2_onnx",
+        doa_barge_in_enabled=True,
+        doa_barge_in_frames=3,
+        doa_barge_in_window_frames=5,
+        doa_barge_in_grace_sec=0.0,
+        barge_in_enabled=True,
+        hardware_playback_enabled=True,
+        playback_volume_percent=80,
+    )
+    pipeline = SimpleNamespace(
+        config=cfg,
+        wake_provider=kws_provider,
+        process_voice_turn=fake_turn,
+        interrupt_tts=fake_interrupt,
+    )
+
+    hw = HardwareAudioController(
+        Mock(),
+        processor_6ch_factory=lambda _c: ReSpeaker6ChProcessor(
+            _FakeDoaEngine(active_rms_thresh=0.05, raw_azi_deg=45.0)
+        ),
+    )
+
+    async def fake_play_tts_chunks(*_args, **_kwargs):
+        reply_started.set()
+        await asyncio.wait_for(tts_cancel_gate.wait(), timeout=3.0)
+
+    hw.play_tts_chunks = fake_play_tts_chunks  # type: ignore[method-assign]
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "sess_awake_llm", input_channel="6ch")
+    )
+
+    def _tone6(amp: int, n_samples: int) -> bytes:
+        arr = np.zeros((n_samples, 6), dtype=np.int16)
+        if amp:
+            t = np.arange(n_samples, dtype=np.float32) / SAMPLE_RATE
+            sig = np.clip(np.round(np.sin(2.0 * np.pi * 500.0 * t) * math.sqrt(2.0) * amp), -32768, 32767).astype(
+                np.int16
+            )
+            arr[:, 2:6] = sig[:, None]
+        return arr.tobytes()
+
+    try:
+        # Wake + speak command
+        reader.feed_data(
+            _tone6(5000, LIVEKIT_KWS_FRAME_SAMPLES * 2)
+            + _tone6(0, FRAME_BYTES // 2) * 2
+            + _tone6(3500, FRAME_BYTES // 2) * 16
+            + _tone6(0, FRAME_BYTES // 2) * 14
+        )
+        await asyncio.wait_for(llm_started.wait(), timeout=3.0)
+        # Simulate LLM taking longer than the awake window: force expiry clock while turn is active
+        hw._awake_until_mono = hw._awake_until_mono - 100.0
+        # Feed idle frames while LLM is still thinking -> must NOT wipe _awake_until_mono to 0.0!
+        reader.feed_data(_tone6(0, FRAME_BYTES // 2) * 6)
+        await asyncio.sleep(0.1)
+        assert hw._awake_until_mono > 0.0
+
+        # Let LLM finish and start TTS playback
+        allow_llm_finish.set()
+        await asyncio.wait_for(reply_started.wait(), timeout=3.0)
+
+        # Speak loud barge-in during playback (amp=5000 would ALSO trip KWS if KWS were wrongly armed!)
+        reader.feed_data(_tone6(5000, 1600) * 4)
+        await asyncio.wait_for(tts_cancel_gate.wait(), timeout=3.0)
+        assert barge_interrupted is True
+        assert hw._doa_barge_in_count == 1
+        assert hw._wake_count == 1  # KWS MUST NOT have re-armed and played wake chime!
+    finally:
+        allow_llm_finish.set()
+        tts_cancel_gate.set()
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task

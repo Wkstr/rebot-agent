@@ -1559,6 +1559,7 @@ class HardwareAudioController:
                             self._stream_player = _player
                         if not playing:
                             playing = True
+                            refresh_awake_window()
                             self._set_state("speaking")
                         await _player.write(raw_bytes, mime_type)
 
@@ -1624,6 +1625,7 @@ class HardwareAudioController:
                 elif should_play and turn.get("tts_chunks"):
                     async with playback_lock:
                         playing = True
+                        refresh_awake_window()
                         self._set_state("speaking")
                         await self.play_tts_chunks(
                             turn["tts_chunks"],
@@ -1905,9 +1907,10 @@ class HardwareAudioController:
                     if processor_6ch is not None:
                         processor_6ch.clear_barge_history()
                 prev_playing = playing
-                if playing and not wake_replying and self._awake_until_mono > 0.0:
-                    # Keep the active conversation window alive throughout long TTS replies
-                    # so natural speech barge-in never expires mid-story.
+                if (playing or in_speech or has_active_turn()) and not wake_replying and self._awake_until_mono > 0.0:
+                    # Keep the active conversation window alive throughout speech capture,
+                    # STT/LLM processing, and TTS playback so DOA barge-in never turns off
+                    # mid-turn and KWS never re-arms during an active dialogue reply.
                     refresh_awake_window()
                 doa_speech_streak = 0
                 if ch_mode == "6ch":
@@ -2190,19 +2193,23 @@ class HardwareAudioController:
                         self._awake_until_mono = max(self._awake_until_mono, now_mono + 5.0)
                     # Strict openWakeWord gating: once awake window expires, ALWAYS require wake word
                     # (including "Hey Jarvis" before saying "停止" during a running background task).
-                    if not in_speech and not playing and not self._keep_awake_for_teaching:
+                    if (
+                        not in_speech
+                        and not playing
+                        and not has_active_turn()
+                        and not self._keep_awake_for_teaching
+                    ):
                         if now_mono >= self._awake_until_mono:
                             if self._awake_until_mono > 0.0:
                                 self._awake_until_mono = 0.0
                             reset_vad_stream(vad_provider)
-                            if not has_active_turn():
-                                if self._audio_focus.is_focused or self._audio_focus.active_leases:
-                                    await asyncio.to_thread(
-                                        self._audio_focus.release_voice_focus,
-                                        reason="awake_timeout",
-                                    )
-                                if self._state != "awaiting_wake":
-                                    self._set_state("awaiting_wake")
+                            if self._audio_focus.is_focused or self._audio_focus.active_leases:
+                                await asyncio.to_thread(
+                                    self._audio_focus.release_voice_focus,
+                                    reason="awake_timeout",
+                                )
+                            if self._state != "awaiting_wake":
+                                self._set_state("awaiting_wake")
                             continue
                 else:
                     loaded_wake_provider = None
