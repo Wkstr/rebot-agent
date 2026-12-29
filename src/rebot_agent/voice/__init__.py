@@ -16,12 +16,21 @@ from rebot_agent.voice.livekit_kws import (
     resolve_livekit_models_dir,
     save_livekit_kws_model,
 )
+from rebot_agent.voice.ipdnet2_doa import (
+    DEFAULT_67MM_MIC_POS,
+    IPDnet2DoaStep,
+    IPDnet2ONNXDoaEngine,
+    ReSpeaker6ChProcessor,
+    StreamingDelayAndSum,
+    resolve_doa_model_path,
+)
 from rebot_agent.voice.respeaker_doa import (
     DEFAULT_VID,
     PARAMETERS,
     ReSpeakerDevice,
     ReSpeakerDoaReader,
     ReSpeakerDoaReading,
+    configure_respeaker_6ch_mode,
     find_respeaker,
 )
 from rebot_agent.voice.sherpa_kws import (

@@ -255,6 +255,13 @@ class VoiceConfig(BaseModel):
     livekit_kws_model_thresholds: dict[str, float] = Field(default_factory=dict)
     livekit_kws_num_threads: int = Field(default=1, ge=1, le=8)
     doa_enabled: bool = True
+    doa_provider: str = "respeaker_usb"  # respeaker_usb | ipdnet2_onnx (auto-enabled in audio_input_channel='6ch')
+    doa_onnx_model_path: str = ""
+    doa_mse_threshold: float | None = Field(default=None, ge=0.02, le=0.95)
+    doa_flip_sign: bool = False
+    doa_onnx_num_threads: int = Field(default=2, ge=1, le=8)
+    doa_barge_in_enabled: bool = True
+    doa_barge_in_frames: int = Field(default=3, ge=1, le=10)
     doa_usb_vid: int = 0x2886
     doa_usb_pid: int | None = None
     doa_poll_interval_sec: float = Field(default=0.25, ge=0.05, le=5.0)
@@ -276,7 +283,7 @@ class VoiceConfig(BaseModel):
     stt_api_key_ref: str = "VOICE_STT_API_KEY"
     tts_api_key_ref: str = "VOICE_TTS_API_KEY"
     audio_input_device: str = "auto"
-    audio_input_channel: str = "mono"  # mono | left | right | dual (stereo: left=AGC, right=linear, dual=right->KWS+left->VAD/STT)
+    audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH1->VAD/STT, CH3..6->IPDnet2 DOA + D&S->KWS)
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)

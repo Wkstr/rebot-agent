@@ -1,0 +1,345 @@
+"""Unit tests for 67mm IPDnet2 ONNX DoA, Delay-and-Sum beamformer, 6ch routing, and DOA barge-in."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from rebot_agent.core.config import VoiceConfig
+from rebot_agent.voice.audio_io import FRAME_BYTES, HardwareAudioController, extract_6ch_channel_pcm16
+from rebot_agent.voice.ipdnet2_doa import (
+    DEFAULT_67MM_MIC_POS,
+    IPDnet2DoaStep,
+    IPDnet2ONNXDoaEngine,
+    ReSpeaker6ChProcessor,
+    SAMPLE_RATE,
+    SPEED_OF_SOUND,
+    StreamingDelayAndSum,
+    resolve_doa_model_path,
+)
+from rebot_agent.voice.livekit_kws import LIVEKIT_KWS_FRAME_SAMPLES, LiveKitKwsWakeWordProvider
+from rebot_agent.voice.respeaker_doa import ReSpeakerDevice
+
+
+class _FakeDoaEngine:
+    """Deterministic fake IPDnet2 engine for fast unit tests."""
+
+    def __init__(self, *, active_rms_thresh: float = 0.05, raw_azi_deg: float = 45.0) -> None:
+        self.mic_pos = DEFAULT_67MM_MIC_POS.copy()
+        self.chunk_samples = 1600
+        self.mse_thresh = 0.23
+        self._active_rms_thresh = active_rms_thresh
+        self._raw_azi_deg = raw_azi_deg
+        self.calls = 0
+
+    def reset_state(self) -> None:
+        self.calls = 0
+
+    def push_and_infer(
+        self,
+        chunk_4ch: np.ndarray,
+        *,
+        angle_offset_deg: float = 0.0,
+        flip_sign: bool = False,
+        mse_thresh: float | None = None,
+    ) -> IPDnet2DoaStep:
+        self.calls += 1
+        rms = float(np.sqrt(np.mean(chunk_4ch * chunk_4ch)))
+        active = rms >= self._active_rms_thresh
+        mse = 0.05 if active else 0.39
+        th = self.mse_thresh if mse_thresh is None else float(mse_thresh)
+        raw = self._raw_azi_deg
+        adj = ((-raw if flip_sign else raw) + float(angle_offset_deg)) % 360.0
+        return IPDnet2DoaStep(
+            raw_azi_deg=raw,
+            adjusted_azi_deg=adj,
+            mse=mse,
+            speech_detected=(mse < th),
+            infer_ms=1.2,
+            tracks=[(raw, mse), ((raw + 180.0) % 360.0, 0.40)],
+        )
+
+
+class _FakeLiveKitSession:
+    def __init__(self, *, trigger_rms: float = 0.06, high_score: float = 0.90) -> None:
+        self._trigger_rms = trigger_rms
+        self._high_score = high_score
+
+    def get_inputs(self):
+        return [
+            SimpleNamespace(name="chunk", shape=[1, LIVEKIT_KWS_FRAME_SAMPLES], type="tensor(float)"),
+            SimpleNamespace(name="s0", shape=[1, 4], type="tensor(float)"),
+        ]
+
+    def get_outputs(self):
+        return [
+            SimpleNamespace(name="score", shape=[1, 1], type="tensor(float)"),
+            SimpleNamespace(name="s0_out", shape=[1, 4], type="tensor(float)"),
+        ]
+
+    def run(self, _outputs, feeds):
+        chunk = feeds["chunk"]
+        rms = float(np.sqrt(np.mean(chunk * chunk)))
+        score = self._high_score if rms >= self._trigger_rms else 0.02
+        return [np.array([[score]], dtype=np.float32), feeds["s0"]]
+
+
+def test_streaming_delay_and_sum_constructive_and_exact_length() -> None:
+    bf = StreamingDelayAndSum(mic_pos=DEFAULT_67MM_MIC_POS)
+    rng = np.random.default_rng(123)
+    n_total = SAMPLE_RATE
+    dry = rng.standard_normal(n_total).astype(np.float32)
+    dry /= np.sqrt(np.mean(dry * dry)) + 1e-12
+
+    theta_deg = 37.0
+    u = np.array([math.cos(math.radians(theta_deg)), math.sin(math.radians(theta_deg)), 0.0])
+    freqs = np.fft.rfftfreq(n_total, d=1.0 / SAMPLE_RATE)
+    spec = np.fft.rfft(dry)
+    raw4 = np.zeros((n_total, 4), dtype=np.float32)
+    for m in range(4):
+        proj_s = float(np.dot(u, DEFAULT_67MM_MIC_POS[m]) / SPEED_OF_SOUND)
+        raw4[:, m] = np.fft.irfft(spec * np.exp(1j * 2.0 * np.pi * freqs * proj_s), n=n_total).astype(np.float32)
+
+    # Stream in 30ms (480-sample) chunks matching parecord FRAME_MS
+    out_on_chunks = []
+    for start in range(0, n_total, 480):
+        chunk = raw4[start : start + 480]
+        y = bf.process(chunk, steer_deg=theta_deg)
+        assert len(y) == len(chunk)
+        out_on_chunks.append(y)
+    y_on = np.concatenate(out_on_chunks)
+
+    # Constant 512-sample group delay (nfft): y_on[512:] aligns with dry[:-512]
+    sl_out = y_on[1024:-512]
+    sl_ref = dry[512:-1024]
+    on_err = float(np.sqrt(np.mean((sl_out - sl_ref) ** 2)))
+    assert on_err < 0.05
+
+    # Off-axis (180 deg away) should be significantly attenuated
+    bf.reset()
+    y_off = bf.process(raw4, steer_deg=(theta_deg + 180.0) % 360.0)
+    off_ratio_db = 20.0 * math.log10(
+        (float(np.sqrt(np.mean(y_off[1024:-512] ** 2))) + 1e-9)
+        / (float(np.sqrt(np.mean(sl_ref ** 2))) + 1e-9)
+    )
+    assert off_ratio_db < -3.0
+
+    # Silence fallback (steer_deg=None) passes CH3 cleanly
+    bf.reset()
+    y_fb = bf.process(raw4, steer_deg=None)
+    fb_err = float(np.sqrt(np.mean((y_fb[1024:-512] - raw4[512:-1024, 0]) ** 2)))
+    assert fb_err < 0.02
+
+
+def test_extract_6ch_channel_pcm16() -> None:
+    arr = np.zeros((10, 6), dtype=np.int16)
+    for c in range(6):
+        arr[:, c] = (c + 1) * 100
+    raw = arr.tobytes()
+    for c in range(6):
+        ch = np.frombuffer(extract_6ch_channel_pcm16(raw, c), dtype=np.int16)
+        assert len(ch) == 10
+        assert np.all(ch == (c + 1) * 100)
+
+
+def test_respeaker_usb_configure_6ch_writes_expected_registers() -> None:
+    writes: list[tuple[int, int, bytes]] = []
+
+    class _FakeUsbDev:
+        idVendor = 0x2886
+        idProduct = 0x001E
+
+        def ctrl_transfer(self, bmRequestType, bRequest, wValue, wIndex, data_or_wLength, timeout):
+            if bmRequestType & 0x80:
+                cmdid = wValue & 0x7F
+                if (wIndex, cmdid) == (33, 35):  # AEC_ASROUTONOFF int32 = 0
+                    return bytes([0, 0, 0, 0, 0])
+                if (wIndex, cmdid) == (35, 15):
+                    return bytes([0, 8, 0])
+                if (wIndex, cmdid) == (35, 19):
+                    return bytes([0, 5, 0])
+                if wIndex == 35 and cmdid in (28, 29, 30, 31):
+                    return bytes([0, 7, cmdid - 28])
+                return bytes([0] * int(data_or_wLength))
+            writes.append((wIndex, wValue, bytes(data_or_wLength)))
+            return len(data_or_wLength)
+
+    dev = ReSpeakerDevice(_FakeUsbDev())
+    state = dev.configure_6ch_aec_residuals()
+    assert state["aec_asroutonoff"] == 0
+    assert state["audio_mgr_op_l"] == (8, 0)
+    assert state["audio_mgr_op_r"] == (5, 0)
+    assert state["ch3_to_ch6_mux"] == [(7, 0), (7, 1), (7, 2), (7, 3)]
+    assert (33, 35, b"\x00\x00\x00\x00") in writes
+    assert (35, 19, bytes([5, 0])) in writes
+
+
+@pytest.mark.asyncio
+async def test_6ch_listen_loop_routes_ds_to_kws_ch1_to_stt_and_ipdnet2_doa_barge_in(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Verify full 6ch pipeline: parecord aux0..aux5, D&S->KWS, CH1->STT, and IPDnet2 DOA double-talk barge-in."""
+    reader = asyncio.StreamReader()
+    spawned_cmds: list[tuple] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = reader
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned_cmds.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    kws_provider = LiveKitKwsWakeWordProvider(
+        models=["hello_moss"],
+        threshold=0.50,
+        cooldown_sec=0.5,
+        models_dir=tmp_path,
+        session_factory=lambda _spec, **_kw: _FakeLiveKitSession(trigger_rms=0.13, high_score=0.91),
+    )
+
+    turns_received: list[dict] = []
+    barge_interrupted = False
+    turn_done = asyncio.Event()
+    reply_started = asyncio.Event()
+    tts_cancel_gate = asyncio.Event()
+
+    async def fake_turn(_runtime, *, audio_bytes, **kwargs):
+        turns_received.append({"audio_bytes": audio_bytes, **kwargs})
+        if len(turns_received) == 1:
+            # First turn triggers a long TTS playback so we can test IPDnet2 DOA double-talk barge-in!
+            kwargs["on_reply"]("讲个故事", "从前有座山...")
+            return {
+                "woken": True,
+                "transcript": "讲个故事",
+                "reply": "从前有座山...",
+                "tts_chunks": [{"audio_b64": "", "mime_type": "audio/wav"}],
+            }
+        kwargs["on_reply"]("停一下", "好的")
+        turn_done.set()
+        return {"woken": True, "transcript": "停一下", "reply": "好的", "tts_chunks": []}
+
+    def fake_interrupt_tts() -> None:
+        nonlocal barge_interrupted
+        barge_interrupted = True
+        tts_cancel_gate.set()
+
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=True,
+        wake_word_provider="livekit_kws",
+        livekit_kws_threshold=0.50,
+        wake_word_reply_enabled=False,
+        audio_input_channel="6ch",
+        doa_enabled=True,
+        doa_provider="ipdnet2_onnx",
+        doa_angle_offset_deg=10.0,
+        doa_barge_in_enabled=True,
+        doa_barge_in_frames=3,
+        barge_in_enabled=True,
+        hardware_playback_enabled=True,
+        playback_volume_percent=80,
+    )
+    pipeline = SimpleNamespace(
+        config=cfg,
+        wake_provider=kws_provider,
+        process_voice_turn=fake_turn,
+        interrupt_tts=fake_interrupt_tts,
+    )
+
+    events: list[tuple[str, dict]] = []
+    bus = Mock()
+    bus.publish_threadsafe.side_effect = lambda topic, payload, **_kw: events.append((topic, payload))
+
+    fake_engine = _FakeDoaEngine(active_rms_thresh=0.05, raw_azi_deg=45.0)
+    hw = HardwareAudioController(
+        bus,
+        processor_6ch_factory=lambda _c: ReSpeaker6ChProcessor(fake_engine, angle_offset_deg=10.0),
+    )
+
+    # Mock play_tts_chunks so it holds `playing=True` until interrupted by DOA barge-in
+    async def fake_play_tts_chunks(*_args, **_kwargs):
+        reply_started.set()
+        await asyncio.wait_for(tts_cancel_gate.wait(), timeout=3.0)
+
+    hw.play_tts_chunks = fake_play_tts_chunks  # type: ignore[method-assign]
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "sess_6ch", input_channel="6ch")
+    )
+
+    def _frame6(ch1_amp: int, mic4_amp: int, n_samples: int) -> bytes:
+        arr = np.zeros((n_samples, 6), dtype=np.int16)
+        arr[:, 0] = ch1_amp
+        arr[:, 2:6] = mic4_amp
+        return arr.tobytes()
+
+    try:
+        # 1. Lead-in speech onset ("Hello..." 100ms on CH3..6 -> populates IPDnet2 DOA at 55 deg)
+        #    followed by wake word peak ("...MOSS" on CH3..6 -> D&S triggers KWS, while CH1 stays 0!)
+        lead_6ch = _frame6(0, 1800, 1600)
+        wake_6ch = _frame6(0, 5000, LIVEKIT_KWS_FRAME_SAMPLES * 2)
+        # 2. First command speech on CH1 + CH3..6 -> triggers Turn 1 & starts long TTS playback
+        cmd1_6ch = _frame6(2200, 3500, FRAME_BYTES // 2) * 16
+        sil_6ch = _frame6(0, 0, FRAME_BYTES // 2) * 14
+        reader.feed_data(lead_6ch + wake_6ch + _frame6(0, 0, FRAME_BYTES // 2) * 3 + cmd1_6ch + sil_6ch)
+
+        await asyncio.wait_for(reply_started.wait(), timeout=3.0)
+        assert hw._doa_source == "ipdnet2_onnx"
+        assert hw._last_wake_doa_deg == 55  # 45 + 10 deg offset
+        assert turns_received[0]["doa_deg"] == 55
+
+        # 3. During TTS playback: non-wake-word speech ("停一下") has CH1 heavily AES-ducked (amp=50 < VAD 450)
+        #    and does NOT trigger KWS (amp=3000 < KWS 0.13*32768=4260),
+        #    but CH3..6 triggers 3x100ms IPDnet2 DOA streak -> MUST fire double-talk barge-in!
+        barge_6ch = _frame6(50, 3000, 1600) * 4  # 400ms -> 4 consecutive IPDnet2 active frames
+        # Follow immediately with clear CH1 speech (after playback stops!) + trailing silence for Turn 2
+        cmd2_6ch = _frame6(2500, 3000, FRAME_BYTES // 2) * 16
+        reader.feed_data(barge_6ch + cmd2_6ch + sil_6ch)
+
+        await asyncio.wait_for(turn_done.wait(), timeout=3.0)
+        assert barge_interrupted is True
+        assert hw._doa_barge_in_count >= 1
+        assert any(t == "voice.barge_in_triggered" and p.get("source") == "ipdnet2_doa" for t, p in events)
+        assert any("--channels=6" in str(a) for a in spawned_cmds[0])
+        assert any("--channel-map=aux0,aux1,aux2,aux3,aux4,aux5" in str(a) for a in spawned_cmds[0])
+        assert len(turns_received) == 2
+        assert turns_received[1]["doa_deg"] == 55
+    finally:
+        tts_cancel_gate.set()
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+
+
+def test_real_67mm_ipdnet2_onnx_model_loads_and_infers_if_present() -> None:
+    """Smoke test the installed 67mm INT8 streaming IPDnet2 ONNX model in data/models/doa."""
+    root = Path(__file__).resolve().parents[2]
+    model_path = resolve_doa_model_path("", root_dir=root)
+    if not model_path.is_file():
+        pytest.skip(f"67mm IPDnet2 ONNX model not installed at {model_path}")
+
+    engine = IPDnet2ONNXDoaEngine(model_path, num_threads=2)
+    step = engine.push_and_infer(np.zeros((1600, 4), dtype=np.float32))
+    assert 0.0 <= step.raw_azi_deg < 360.0
+    assert step.speech_detected is False
+    assert step.mse > engine.mse_thresh

@@ -314,10 +314,11 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
           <select
             value={String(cfg.audio_input_channel || "mono")}
             onChange={(e) => setCfg({ ...cfg, audio_input_channel: e.target.value })}
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
           >
             <option value="mono">默认单声道</option>
-            <option value="dual">双路分离 (右唤醒 + 左AGC识别 · 推荐)</option>
+            <option value="6ch">6通道全双工 (IPDnet2 DOA + D&amp;S唤醒 + CH1识别 · 67mm推荐)</option>
+            <option value="dual">双路分离 (右唤醒 + 左AGC识别)</option>
             <option value="left">左声道 (非线性+AGC)</option>
             <option value="right">右声道 (线性波束)</option>
           </select>
