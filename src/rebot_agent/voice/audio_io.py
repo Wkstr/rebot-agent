@@ -942,6 +942,7 @@ class HardwareAudioController:
             mse_thresh=mse_th,
             speech_source=str(getattr(cfg, "audio_6ch_speech_source", "ds") or "ds") if cfg is not None else "ds",
             speech_gain=float(getattr(cfg, "audio_6ch_speech_gain", 3.5)) if cfg is not None else 3.5,
+            speech_hpf_hz=float(getattr(cfg, "audio_6ch_speech_hpf_hz", 120.0)) if cfg is not None else 120.0,
         )
 
     @property
@@ -1443,6 +1444,14 @@ class HardwareAudioController:
                                 continue
                         # Record feedback immediately for Web UI / conversation history
                         _record_task_feedback(kind, task_id, text)
+                        # Refresh awake window BEFORE proactive playback begins for voice-initiated
+                        # tasks/subagents so DOA barge-in stays active even if arm motion exceeded 10s.
+                        if (
+                            (kind == "task_result" and (task_id in voice_initiated_tasks or self._awake_until_mono > 0.0))
+                            or (kind == "subagent_result" and (task_id in voice_initiated_jobs or self._awake_until_mono > 0.0))
+                            or (kind == "task_step" and (task_id in voice_initiated_tasks or self._awake_until_mono > 0.0))
+                        ):
+                            refresh_awake_window()
                         spoke = False
                         if not in_speech and (kind != "task_step" or not has_active_turn()):
                             spoke = await _speak_proactive_text(text)
@@ -2215,6 +2224,7 @@ class HardwareAudioController:
                     doa_barge_triggered = False
                     doa_barge_info: tuple[float | None, float, float] = (None, 1.0, 360.0)
                     doa_barge_frames = max(1, int(getattr(cfg, "doa_barge_in_frames", 3)))
+                    doa_barge_window = max(doa_barge_frames, int(getattr(cfg, "doa_barge_in_window_frames", 5)))
                     if allow_barge and use_doa_barge:
                         # In 6ch DOA-barge-in mode, rely exclusively on 4-layer guarded IPDnet2 DOA
                         # (mono Silero VAD on AGC-boosted CH1 cannot distinguish residual TTS echo
@@ -2222,11 +2232,12 @@ class HardwareAudioController:
                         reset_vad_stream(vad_provider)
                         grace_sec = float(getattr(cfg, "doa_barge_in_grace_sec", 0.40))
                         min_kws_rms = float(getattr(cfg, "doa_barge_in_min_kws_rms", 80.0))
-                        max_mse = float(getattr(cfg, "doa_barge_in_mse_threshold", 0.15))
-                        max_spread = float(getattr(cfg, "doa_barge_in_max_spread_deg", 30.0))
+                        max_mse = float(getattr(cfg, "doa_barge_in_mse_threshold", 0.18))
+                        max_spread = float(getattr(cfg, "doa_barge_in_max_spread_deg", 35.0))
                         if (time.monotonic() - playing_started_mono) >= grace_sec and kws_rms >= min_kws_rms:
                             ok_c, mean_deg, max_mse_c, spread_c = processor_6ch.eval_barge_cluster(
                                 required_frames=doa_barge_frames,
+                                window_frames=doa_barge_window,
                                 max_mse=max_mse,
                                 max_spread_deg=max_spread,
                             )
@@ -2298,7 +2309,10 @@ class HardwareAudioController:
                             barge_in_grace_frames = 14 if doa_barge_triggered else 0
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
-                            speech_buf = bytearray(b"".join(pre_roll))
+                            # On DOA barge-in, keep only the most recent ~180ms (6 frames) of pre_roll
+                            # to trim earlier playback-residual echo while preserving barge-in word onset.
+                            kept_pre = list(pre_roll)[-6:] if doa_barge_triggered else list(pre_roll)
+                            speech_buf = bytearray(b"".join(kept_pre))
                             speech_buf.extend(frame)
                             self._set_state("speech_detected")
                     else:

@@ -290,8 +290,13 @@ async def test_6ch_listen_loop_routes_ds_to_kws_ch1_to_stt_and_ipdnet2_doa_barge
 
     def _frame6(ch1_amp: int, mic4_amp: int, n_samples: int) -> bytes:
         arr = np.zeros((n_samples, 6), dtype=np.int16)
-        arr[:, 0] = ch1_amp
-        arr[:, 2:6] = mic4_amp
+        t = np.arange(n_samples, dtype=np.float32) / SAMPLE_RATE
+        carrier = np.sin(2.0 * np.pi * 500.0 * t) * math.sqrt(2.0)
+        if ch1_amp:
+            arr[:, 0] = np.clip(np.round(carrier * ch1_amp), -32768, 32767).astype(np.int16)
+        if mic4_amp:
+            sig = np.clip(np.round(carrier * mic4_amp), -32768, 32767).astype(np.int16)
+            arr[:, 2:6] = sig[:, None]
         return arr.tobytes()
 
     try:
@@ -366,6 +371,41 @@ def test_barge_cluster_rejects_jumping_angles_and_high_mse_accepts_wraparound() 
     assert spread == pytest.approx(8.0, abs=0.1)
     assert mean_deg is not None and (mean_deg >= 357.0 or mean_deg <= 1.0)
 
+    # 4. Sliding 3-of-5 window: survives 2 transient motor-noise outlier frames while clustering 3 good frames
+    proc.clear_barge_history()
+    proc._recent_steps.extend(
+        [
+            (270.0, 0.09, True),
+            (110.0, 0.21, True),  # motor spike (high mse + wrong angle)
+            (273.0, 0.14, True),
+            (272.0, 0.28, False),  # momentary dropout
+            (268.0, 0.16, True),
+        ]
+    )
+    ok_strict, _, _, _ = proc.eval_barge_cluster(required_frames=3, window_frames=3, max_mse=0.18, max_spread_deg=35.0)
+    assert ok_strict is False
+    ok_slide, mean_deg, max_m, spread = proc.eval_barge_cluster(
+        required_frames=3, window_frames=5, max_mse=0.18, max_spread_deg=35.0
+    )
+    assert ok_slide is True
+    assert mean_deg is not None and 268.0 <= mean_deg <= 273.0
+    assert max_m == pytest.approx(0.16)
+    assert spread == pytest.approx(5.0, abs=0.1)
+
+    # 5. Sliding 3-of-5 window STILL rejects diffuse angles even when 4 frames pass MSE
+    proc.clear_barge_history()
+    proc._recent_steps.extend(
+        [
+            (10.0, 0.08, True),
+            (95.0, 0.09, True),
+            (180.0, 0.10, True),
+            (265.0, 0.11, True),
+            (310.0, 0.12, True),
+        ]
+    )
+    ok_diff, _, _, _ = proc.eval_barge_cluster(required_frames=3, window_frames=5, max_mse=0.18, max_spread_deg=35.0)
+    assert ok_diff is False
+
 
 def test_build_capture_cmd_uses_direct_alsa_arecord_for_6ch_hw(monkeypatch) -> None:
     import shutil
@@ -424,6 +464,17 @@ def test_6ch_processor_ds_speech_source_survives_crushed_ch1_and_soft_clips() ->
     assert float(np.sqrt(np.mean(ch1_speech ** 2))) == pytest.approx(0.0)
     # D&S speech is ~3.5x stronger than raw D&S KWS and completely unaffected by CH1=0
     assert float(np.sqrt(np.mean(ds_speech ** 2))) > float(np.sqrt(np.mean(ds_kws ** 2))) * 2.5
+
+    # Verify 120Hz HPF strongly attenuates low-frequency 40Hz motor rumble while passing 600Hz speech
+    rumble = (np.sin(2.0 * np.pi * 40.0 * t) * 2000.0).astype(np.int16)
+    arr_low = np.zeros((1600, 6), dtype=np.int16)
+    arr_low[:, 2:6] = rumble[:, None]
+    proc_hpf = ReSpeaker6ChProcessor(_FakeDoaEngine(active_rms_thresh=0.05, raw_azi_deg=0.0), speech_hpf_hz=120.0)
+    proc_hpf.process_frame(arr_low.tobytes())
+    res_low = proc_hpf.process_frame(arr_low.tobytes())
+    low_rms = float(np.sqrt(np.mean(np.frombuffer(res_low.speech_pcm, dtype=np.int16).astype(np.float32) ** 2)))
+    speech_rms = float(np.sqrt(np.mean(ds_speech ** 2)))
+    assert low_rms < speech_rms * 0.25
 
 
 @pytest.mark.asyncio

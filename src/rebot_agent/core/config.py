@@ -262,8 +262,9 @@ class VoiceConfig(BaseModel):
     doa_onnx_num_threads: int = Field(default=2, ge=1, le=8)
     doa_barge_in_enabled: bool = True
     doa_barge_in_frames: int = Field(default=3, ge=1, le=10)
-    doa_barge_in_mse_threshold: float = Field(default=0.15, ge=0.02, le=0.50)
-    doa_barge_in_max_spread_deg: float = Field(default=30.0, ge=5.0, le=180.0)
+    doa_barge_in_window_frames: int = Field(default=5, ge=1, le=12)
+    doa_barge_in_mse_threshold: float = Field(default=0.18, ge=0.02, le=0.50)
+    doa_barge_in_max_spread_deg: float = Field(default=35.0, ge=5.0, le=180.0)
     doa_barge_in_min_kws_rms: float = Field(default=80.0, ge=0.0, le=5000.0)
     doa_barge_in_grace_sec: float = Field(default=0.40, ge=0.0, le=3.0)
     doa_usb_vid: int = 0x2886
@@ -290,6 +291,7 @@ class VoiceConfig(BaseModel):
     audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH3..6->IPDnet2 DOA + D&S->KWS & VAD/STT)
     audio_6ch_speech_source: str = "ds"  # ds (4-mic IPDnet2 D&S + soft gain) | ch1 (XVF3800 8,0 processed)
     audio_6ch_speech_gain: float = Field(default=3.5, ge=0.5, le=12.0)
+    audio_6ch_speech_hpf_hz: float = Field(default=120.0, ge=0.0, le=400.0)
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)

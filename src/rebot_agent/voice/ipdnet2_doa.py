@@ -360,6 +360,54 @@ class StreamingDelayAndSum:
         return out
 
 
+class _StreamingBiquadHPF:
+    """Zero-dependency 2nd-order Butterworth high-pass filter (Direct Form II Transposed)."""
+
+    def __init__(self, cutoff_hz: float = 120.0, *, fs: float = float(SAMPLE_RATE)) -> None:
+        self.cutoff_hz = max(0.0, float(cutoff_hz))
+        self.fs = float(fs)
+        self._z1 = 0.0
+        self._z2 = 0.0
+        if self.cutoff_hz > 0.0 and self.cutoff_hz < self.fs * 0.45:
+            w0 = 2.0 * math.pi * self.cutoff_hz / self.fs
+            c = math.cos(w0)
+            s = math.sin(w0)
+            alpha = s / math.sqrt(2.0)
+            a0 = 1.0 + alpha
+            self._b0 = ((1.0 + c) * 0.5) / a0
+            self._b1 = -(1.0 + c) / a0
+            self._b2 = self._b0
+            self._a1 = (-2.0 * c) / a0
+            self._a2 = (1.0 - alpha) / a0
+            self._enabled = True
+        else:
+            self._b0 = 1.0
+            self._b1 = 0.0
+            self._b2 = 0.0
+            self._a1 = 0.0
+            self._a2 = 0.0
+            self._enabled = False
+
+    def reset(self) -> None:
+        self._z1 = 0.0
+        self._z2 = 0.0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if not self._enabled or len(x) == 0:
+            return x
+        b0, b1, b2, a1, a2 = self._b0, self._b1, self._b2, self._a1, self._a2
+        z1, z2 = self._z1, self._z2
+        y = np.empty(len(x), dtype=np.float32)
+        for i, xi_val in enumerate(x.tolist()):
+            yi = b0 * xi_val + z1
+            z1 = b1 * xi_val - a1 * yi + z2
+            z2 = b2 * xi_val - a2 * yi
+            y[i] = yi
+        self._z1 = z1
+        self._z2 = z2
+        return y
+
+
 @dataclass(slots=True)
 class Frame6ChResult:
     speech_pcm: bytes
@@ -385,6 +433,7 @@ class ReSpeaker6ChProcessor:
         mse_thresh: float | None = None,
         speech_source: str = "ds",
         speech_gain: float = 3.5,
+        speech_hpf_hz: float = 120.0,
     ) -> None:
         self.doa_engine = doa_engine
         self.beamformer = StreamingDelayAndSum(mic_pos=doa_engine.mic_pos)
@@ -395,6 +444,7 @@ class ReSpeaker6ChProcessor:
         src = str(speech_source or "ds").strip().lower()
         self.speech_source = "ch1" if src == "ch1" else "ds"
         self.speech_gain = max(0.5, min(12.0, float(speech_gain)))
+        self.speech_hpf = _StreamingBiquadHPF(cutoff_hz=speech_hpf_hz, fs=float(SAMPLE_RATE))
 
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
@@ -424,38 +474,71 @@ class ReSpeaker6ChProcessor:
         self,
         *,
         required_frames: int = 3,
-        max_mse: float = 0.15,
-        max_spread_deg: float = 30.0,
+        window_frames: int | None = None,
+        max_mse: float = 0.18,
+        max_spread_deg: float = 35.0,
     ) -> tuple[bool, float | None, float, float]:
-        """Check whether the last `required_frames` 100ms steps form a tight, high-confidence human speech cluster.
+        """Check whether at least `required_frames` of the last `window_frames` 100ms steps form a tight
+        high-confidence human speech cluster (e.g. 3-of-5 sliding window resists momentary motor spikes).
 
         Returns:
             (triggered, cluster_mean_deg, cluster_max_mse, cluster_spread_deg)
         """
         n_req = max(1, int(required_frames))
+        win_n = n_req if window_frames is None else max(n_req, int(window_frames))
         if len(self._recent_steps) < n_req:
             return False, None, 1.0, 360.0
-        window = list(self._recent_steps)[-n_req:]
-        if not all(det and mse < float(max_mse) for _deg, mse, det in window):
-            return False, None, max(mse for _deg, mse, _det in window), 360.0
+        window = list(self._recent_steps)[-win_n:]
+        good = [(deg % 360.0, mse) for deg, mse, det in window if det and mse < float(max_mse)]
+        if len(good) < n_req:
+            worst_mse = max(mse for _deg, mse, _det in window)
+            return False, None, worst_mse, 360.0
 
-        degs = [deg for deg, _mse, _det in window]
-        max_mse_val = max(mse for _deg, mse, _det in window)
-        # Circular pairwise spread (handles 359° <-> 1° wraparound cleanly)
-        spread = 0.0
-        for i in range(len(degs)):
-            for j in range(i + 1, len(degs)):
-                diff = abs(((degs[i] - degs[j] + 180.0) % 360.0) - 180.0)
-                if diff > spread:
-                    spread = diff
+        # Exact circular-arc cluster search: any cluster of arc <= max_spread_deg (<180°)
+        # starts at one of its members `anchor` with all members in [0, max_spread_deg] CCW.
+        best_cluster: list[tuple[float, float]] | None = None
+        best_key: tuple[float, float] = (1e9, 1e9)
+        min_spread_seen = 360.0
+
+        for anchor_deg, _anchor_mse in good:
+            rel = sorted(
+                (((deg - anchor_deg) % 360.0, deg, mse) for deg, mse in good),
+                key=lambda item: item[0],
+            )
+            if len(rel) >= n_req:
+                span_k = rel[n_req - 1][0]
+                if span_k < min_spread_seen:
+                    min_spread_seen = span_k
+            in_arc = [(deg, mse) for off, deg, mse in rel if off <= float(max_spread_deg)]
+            if len(in_arc) >= n_req:
+                # Pick the n_req lowest-MSE frames inside this tight angular arc
+                chosen = sorted(in_arc, key=lambda item: item[1])[:n_req]
+                c_degs = [d for d, _m in chosen]
+                c_spread = 0.0
+                for i in range(len(c_degs)):
+                    for j in range(i + 1, len(c_degs)):
+                        diff = abs(((c_degs[i] - c_degs[j] + 180.0) % 360.0) - 180.0)
+                        if diff > c_spread:
+                            c_spread = diff
+                c_max_mse = max(m for _d, m in chosen)
+                key = (c_max_mse, c_spread)
+                if key < best_key:
+                    best_key = key
+                    best_cluster = chosen
+
+        if best_cluster is None:
+            return False, None, max(m for _d, m in good), min_spread_seen
+
+        degs = [d for d, _m in best_cluster]
         sin_m = sum(math.sin(math.radians(d)) for d in degs) / len(degs)
         cos_m = sum(math.cos(math.radians(d)) for d in degs) / len(degs)
         mean_deg = math.degrees(math.atan2(sin_m, cos_m)) % 360.0
-        return (spread <= float(max_spread_deg)), mean_deg, max_mse_val, spread
+        return True, mean_deg, best_key[0], best_key[1]
 
     def reset(self) -> None:
         self.doa_engine.reset_state()
         self.beamformer.reset()
+        self.speech_hpf.reset()
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
         self._recent_steps.clear()
@@ -531,7 +614,8 @@ class ReSpeaker6ChProcessor:
         kws_f32 = self.beamformer.process(raw4_f32, steer_deg)
         kws_i16 = np.round(np.clip(kws_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
         if self.speech_source == "ds":
-            speech_f32 = np.tanh(kws_f32 * self.speech_gain)
+            speech_clean = self.speech_hpf.process(kws_f32)
+            speech_f32 = np.tanh(speech_clean * self.speech_gain)
             speech_i16 = np.round(np.clip(speech_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
             speech_pcm = speech_i16.tobytes()
         else:
