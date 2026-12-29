@@ -259,23 +259,45 @@ def _build_capture_cmd(
 
 
 def generate_wake_chime_wav(rate: int = SAMPLE_RATE) -> bytes:
-    """Generate a crisp, pleasant ascending two-tone chime WAV for local wake confirmation."""
-    pcm = bytearray()
-    notes: list[tuple[float, float]] = [(587.33, 0.085), (0.0, 0.025), (880.0, 0.13)]
-    for freq_hz, dur_sec in notes:
-        n_samples = max(1, int(rate * dur_sec))
-        if freq_hz <= 0.0:
-            pcm.extend(bytes(n_samples * 2))
-            continue
-        fade = max(1, min(n_samples // 4, int(rate * 0.015)))
-        for i in range(n_samples):
-            env = 1.0
-            if i < fade:
-                env = i / fade
-            elif i >= n_samples - fade:
-                env = max(0.0, (n_samples - 1 - i) / fade)
-            sample = int(9000 * env * math.sin(2.0 * math.pi * freq_hz * i / rate))
-            pcm.extend(struct.pack("<h", sample))
+    """Generate a soft, warm overlapping two-note marimba/chime WAV for wake confirmation."""
+    total_sec = 0.34
+    n_total = max(1, int(round(rate * total_sec)))
+    buf = [0.0] * n_total
+
+    # Warm open fifth (G4 -> D5) with gentle overlap, soft cosine attack, and natural exponential decay
+    notes: list[tuple[float, float, float, float, float, float]] = [
+        # (start_sec, dur_sec, freq_hz, amp, attack_sec, decay_tau_sec)
+        (0.000, 0.230, 392.00, 3600.0, 0.022, 0.095),
+        (0.085, 0.255, 587.33, 4100.0, 0.025, 0.115),
+    ]
+    for start_sec, dur_sec, freq_hz, amp, attack_sec, tau_sec in notes:
+        i0 = int(round(start_sec * rate))
+        n_note = max(1, int(round(dur_sec * rate)))
+        n_att = max(1, int(round(attack_sec * rate)))
+        n_tail = max(1, int(round(0.035 * rate)))
+        for k in range(n_note):
+            idx = i0 + k
+            if idx >= n_total:
+                break
+            t = k / rate
+            # Smooth raised-cosine attack (zero click) * natural exponential decay
+            att = 0.5 * (1.0 - math.cos(math.pi * k / n_att)) if k < n_att else 1.0
+            dec = math.exp(-t / tau_sec)
+            tail = (
+                0.5 * (1.0 + math.cos(math.pi * (k - (n_note - n_tail)) / n_tail))
+                if k >= n_note - n_tail
+                else 1.0
+            )
+            env = att * dec * tail
+            # Fundamental + subtle warm 2nd harmonic that decays twice as fast (acoustic bell/marimba feel)
+            h1 = math.sin(2.0 * math.pi * freq_hz * t)
+            h2 = 0.10 * math.exp(-t / (tau_sec * 0.45)) * math.sin(4.0 * math.pi * freq_hz * t)
+            buf[idx] += amp * env * (h1 + h2)
+
+    pcm = bytearray(n_total * 2)
+    for idx, val in enumerate(buf):
+        clamped = max(-32767, min(32767, int(round(val))))
+        struct.pack_into("<h", pcm, idx * 2, clamped)
     return pcm_to_wav_bytes(bytes(pcm), rate=rate, channels=1)
 
 
