@@ -279,6 +279,7 @@ class VoiceConfig(BaseModel):
     tts_model: str = "tts-1"
     tts_voice: str = "zh-CN-XiaoxiaoNeural"
     barge_in_enabled: bool = True
+    barge_in_mode: str = "speech"  # speech (360-deg DOA/VAD speech barge-in) | wake_word (wake-word-only barge-in during TTS)
     soft_stop_keywords: list[str] = Field(
         default_factory=lambda: ["停", "停止", "别动", "停下", "stop", "cancel"]
     )

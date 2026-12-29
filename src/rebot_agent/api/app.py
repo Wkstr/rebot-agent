@@ -135,6 +135,7 @@ class VoiceConfigUpdateBody(BaseModel):
     doa_onnx_num_threads: int | None = Field(default=None, ge=1, le=8)
     doa_barge_in_enabled: bool | None = None
     doa_barge_in_frames: int | None = Field(default=None, ge=1, le=10)
+    doa_barge_in_window_frames: int | None = Field(default=None, ge=1, le=12)
     doa_barge_in_mse_threshold: float | None = Field(default=None, ge=0.02, le=0.50)
     doa_barge_in_max_spread_deg: float | None = Field(default=None, ge=5.0, le=180.0)
     doa_barge_in_min_kws_rms: float | None = Field(default=None, ge=0.0, le=5000.0)
@@ -151,6 +152,7 @@ class VoiceConfigUpdateBody(BaseModel):
     tts_model: str | None = None
     tts_voice: str | None = None
     barge_in_enabled: bool | None = None
+    barge_in_mode: str | None = None
     language: str | None = None
     remote_stt_base_url: str | None = None
     remote_tts_base_url: str | None = None
@@ -158,6 +160,9 @@ class VoiceConfigUpdateBody(BaseModel):
     tts_api_key: str | None = None
     audio_input_device: str | None = None
     audio_input_channel: str | None = None
+    audio_6ch_speech_source: str | None = None
+    audio_6ch_speech_gain: float | None = Field(default=None, ge=0.5, le=12.0)
+    audio_6ch_speech_hpf_hz: float | None = Field(default=None, ge=0.0, le=400.0)
     audio_output_device: str | None = None
     hardware_playback_enabled: bool | None = None
     playback_volume_percent: int | None = Field(default=None, ge=0, le=100)

@@ -2060,14 +2060,18 @@ class HardwareAudioController:
                             self._set_state("awaiting_wake")
 
                     now_mono = time.monotonic()
+                    barge_mode = str(getattr(cfg, "barge_in_mode", "speech") or "speech").strip().lower()
                     use_doa_barge_active = (
-                        ch_mode == "6ch"
+                        barge_mode != "wake_word"
+                        and ch_mode == "6ch"
                         and processor_6ch is not None
                         and bool(getattr(cfg, "doa_barge_in_enabled", True))
                     )
-                    # During active-conversation playback in 6ch DOA-barge-in mode, the user is ALREADY
-                    # awake and IPDnet2 DOA handles 360-deg speech interruption; skip KWS while awake
-                    # playback runs so low-threshold KWS (e.g. 0.30) never false-triggers on TTS echo.
+                    # During active-conversation playback:
+                    # - In `wake_word` mode, keep KWS active so only wake words can interrupt playback
+                    #   (still protected by IPDnet2 DOA anti-echo gating).
+                    # - In 6ch `speech` (DOA-barge-in) mode, skip KWS while awake playback runs so
+                    #   low-threshold KWS never false-triggers on TTS echo.
                     need_oww = not in_speech and (
                         (playing and (not use_doa_barge_active or now_mono >= self._awake_until_mono))
                         or now_mono >= self._awake_until_mono
@@ -2219,8 +2223,10 @@ class HardwareAudioController:
 
                 # If currently playing back TTS, watch for user barge-in speech
                 if playing and not in_speech:
+                    barge_mode = str(getattr(cfg, "barge_in_mode", "speech") or "speech").strip().lower()
                     allow_barge = (
                         cfg.barge_in_enabled
+                        and barge_mode != "wake_word"
                         and (not use_oww or time.monotonic() < self._awake_until_mono)
                     )
                     use_doa_barge = (
