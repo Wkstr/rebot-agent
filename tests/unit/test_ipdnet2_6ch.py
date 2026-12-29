@@ -331,6 +331,22 @@ async def test_6ch_listen_loop_routes_ds_to_kws_ch1_to_stt_and_ipdnet2_doa_barge
             await loop_task
 
 
+def test_build_capture_cmd_uses_direct_alsa_arecord_for_6ch_hw(monkeypatch) -> None:
+    import shutil
+    from rebot_agent.voice.audio_io import _build_capture_cmd
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    cmd = _build_capture_cmd(capture_channels=6, in_dev="hw:1,0", latency_msec=30)
+    assert cmd[0] == "arecord"
+    assert "-D" in cmd and "hw:1,0" in cmd
+    assert "-c" in cmd and "6" in cmd
+    assert "-r" in cmd and "16000" in cmd
+
+    cmd_pa = _build_capture_cmd(capture_channels=6, in_dev="", latency_msec=30)
+    assert cmd_pa[0] == "parecord"
+    assert "--channels=6" in cmd_pa
+
+
 def test_real_67mm_ipdnet2_onnx_model_loads_and_infers_if_present() -> None:
     """Smoke test the installed 67mm INT8 streaming IPDnet2 ONNX model in data/models/doa."""
     root = Path(__file__).resolve().parents[2]

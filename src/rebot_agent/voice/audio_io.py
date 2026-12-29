@@ -94,71 +94,168 @@ def extract_6ch_channel_pcm16(raw_6ch_pcm: bytes, channel_idx: int) -> bytes:
     return samples[channel_idx::USB_6CH_CHANNELS].tobytes()
 
 
-def ensure_respeaker_pro_audio_profile() -> dict[str, Any]:
-    """Ensure the ReSpeaker C16K6Ch PipeWire card uses `pro-audio` for raw bit-exact 6ch capture.
+def find_respeaker_alsa_capture_device(
+    *,
+    vid: int = 0x2886,
+    pid: int | None = None,
+) -> str | None:
+    """Find the direct ALSA `hw:<card>,0` capture device for ReSpeaker XVF3800 via sysfs USB VID."""
+    from pathlib import Path
 
-    PipeWire's default `analog-surround-21` exposes only 3 channels and `analog-surround-51`
-    remaps/mutes rear/center/LFE channels. Switching to `pro-audio` exposes exact 6-channel
-    `aux0..aux5` input alongside working `pro-output-0` playback.
+    vid_hex = f"{int(vid):04x}"
+    pid_hex = f"{int(pid):04x}" if pid is not None else None
+    sound_root = Path("/sys/class/sound")
+    if sound_root.is_dir():
+        for card_dir in sorted(sound_root.glob("card[0-9]*")):
+            m = re.match(r"card(\d+)$", card_dir.name)
+            if not m:
+                continue
+            card_num = int(m.group(1))
+            for rel in ("device/../idVendor", "device/idVendor"):
+                vpath = card_dir / rel
+                if vpath.is_file():
+                    try:
+                        if vpath.read_text().strip().lower() == vid_hex:
+                            if pid_hex is not None:
+                                ppath = vpath.parent / "idProduct"
+                                if not ppath.is_file() or ppath.read_text().strip().lower() != pid_hex:
+                                    continue
+                            return f"hw:{card_num},0"
+                    except OSError:
+                        pass
+
+    if shutil.which("arecord") is not None:
+        try:
+            out = subprocess.check_output(["arecord", "-l"], env=_c_env(), text=True, timeout=3.0)
+            for line in out.splitlines():
+                low = line.lower()
+                if any(k in low for k in ("c16k6ch", "respeaker", "xvf3800", "seeed")):
+                    mc = re.search(r"card\s+(\d+):", line)
+                    md = re.search(r"device\s+(\d+):", line)
+                    if mc:
+                        return f"hw:{mc.group(1)},{md.group(1) if md else '0'}"
+        except Exception:
+            pass
+    return None
+
+
+def ensure_respeaker_6ch_alsa_mode(
+    *,
+    vid: int = 0x2886,
+    pid: int | None = None,
+) -> dict[str, Any]:
+    """Configure PipeWire to output-only (`output:analog-stereo`) so direct ALSA 6ch capture has zero dropouts.
+
+    Why: PipeWire's `pro-audio` profile causes ~44% periodic zero-block dropouts on 16 kHz USB 6ch
+    capture, while `analog-surround-51` scrambles rear/center/LFE channel order and mutes channels.
+    Switching PipeWire to `output:analog-stereo` keeps `paplay` full-duplex playback working while
+    releasing ALSA `hw:<card>,0` capture for bit-exact, zero-dropout `arecord -c 6`.
     """
+    alsa_dev = find_respeaker_alsa_capture_device(vid=vid, pid=pid)
     if shutil.which("pactl") is None:
-        return {"ok": False, "changed": False, "reason": "pactl_not_found"}
+        return {"ok": alsa_dev is not None, "changed": False, "alsa_device": alsa_dev, "reason": "pactl_not_found"}
     try:
         raw = subprocess.check_output(["pactl", "list", "cards"], env=_c_env(), text=True, timeout=3.0)
     except Exception as exc:
-        return {"ok": False, "changed": False, "reason": str(exc)}
+        return {"ok": False, "changed": False, "alsa_device": alsa_dev, "reason": str(exc)}
 
     card_name = ""
     active_profile = ""
-    has_pro_audio = False
+    has_out_only = False
     cur_name = ""
     cur_desc = ""
     cur_active = ""
-    cur_pro = False
+    cur_out_only = False
 
     def _flush() -> None:
-        nonlocal card_name, active_profile, has_pro_audio
+        nonlocal card_name, active_profile, has_out_only
         combined = f"{cur_name} {cur_desc}".lower()
         if cur_name and any(k in combined for k in ("respeaker", "xvf3800", "c16k6ch", "seeed")):
             card_name = cur_name
             active_profile = cur_active
-            has_pro_audio = cur_pro
+            has_out_only = cur_out_only
 
     for line in raw.splitlines():
         s = line.strip()
         if s.startswith("Card #"):
             _flush()
             cur_name = cur_desc = cur_active = ""
-            cur_pro = False
+            cur_out_only = False
         elif s.startswith("Name:"):
             cur_name = s.split("Name:", 1)[1].strip()
         elif s.startswith("device.description ="):
             cur_desc = s.split("=", 1)[1].strip().strip('"')
-        elif s.startswith("pro-audio:"):
-            cur_pro = True
+        elif s.startswith("output:analog-stereo:"):
+            cur_out_only = True
         elif s.startswith("Active Profile:"):
             cur_active = s.split("Active Profile:", 1)[1].strip()
     _flush()
 
     if not card_name:
-        return {"ok": False, "changed": False, "reason": "respeaker_card_not_found"}
-    if not has_pro_audio:
-        return {"ok": False, "changed": False, "card": card_name, "reason": "pro_audio_unavailable"}
-    if active_profile == "pro-audio":
-        return {"ok": True, "changed": False, "card": card_name, "profile": "pro-audio"}
+        return {"ok": alsa_dev is not None, "changed": False, "alsa_device": alsa_dev, "reason": "respeaker_card_not_found"}
+    if not has_out_only:
+        return {"ok": False, "changed": False, "card": card_name, "alsa_device": alsa_dev, "reason": "output_analog_stereo_unavailable"}
+    if active_profile == "output:analog-stereo":
+        return {"ok": True, "changed": False, "card": card_name, "profile": "output:analog-stereo", "alsa_device": alsa_dev}
 
     try:
         subprocess.check_call(
-            ["pactl", "set-card-profile", card_name, "pro-audio"],
+            ["pactl", "set-card-profile", card_name, "output:analog-stereo"],
             env=_c_env(),
             timeout=3.0,
         )
         time.sleep(0.35)
-        logger.info("Switched ReSpeaker PipeWire card '%s' profile: %s -> pro-audio", card_name, active_profile)
-        return {"ok": True, "changed": True, "card": card_name, "profile": "pro-audio"}
+        logger.info(
+            "Switched ReSpeaker PipeWire card '%s' profile: %s -> output:analog-stereo (direct ALSA capture=%s)",
+            card_name,
+            active_profile,
+            alsa_dev,
+        )
+        return {"ok": True, "changed": True, "card": card_name, "profile": "output:analog-stereo", "alsa_device": alsa_dev}
     except Exception as exc:
-        logger.warning("Failed to switch ReSpeaker card '%s' to pro-audio: %s", card_name, exc)
-        return {"ok": False, "changed": False, "card": card_name, "reason": str(exc)}
+        logger.warning("Failed to switch ReSpeaker card '%s' to output:analog-stereo: %s", card_name, exc)
+        return {"ok": False, "changed": False, "card": card_name, "alsa_device": alsa_dev, "reason": str(exc)}
+
+
+def _build_capture_cmd(
+    *,
+    capture_channels: int,
+    in_dev: str,
+    latency_msec: int = 30,
+) -> list[str]:
+    """Build subprocess capture command: direct ALSA `arecord` for 6ch `hw:*`, else `parecord`."""
+    if capture_channels == USB_6CH_CHANNELS and in_dev.startswith("hw:") and shutil.which("arecord") is not None:
+        period_us = max(10000, int(latency_msec) * 1000)
+        buffer_us = max(period_us * 4, 120000)
+        return [
+            "arecord",
+            "-q",
+            "-D",
+            in_dev,
+            "-f",
+            "S16_LE",
+            "-r",
+            str(SAMPLE_RATE),
+            "-c",
+            str(USB_6CH_CHANNELS),
+            "-t",
+            "raw",
+            f"--period-time={period_us}",
+            f"--buffer-time={buffer_us}",
+        ]
+    cmd = [
+        "parecord",
+        "--raw",
+        f"--latency-msec={latency_msec}",
+        "--format=s16le",
+        f"--rate={SAMPLE_RATE}",
+        f"--channels={capture_channels}",
+    ]
+    if capture_channels == USB_6CH_CHANNELS:
+        cmd.append("--channel-map=aux0,aux1,aux2,aux3,aux4,aux5")
+    if in_dev:
+        cmd.append(f"--device={in_dev}")
+    return cmd
 
 
 def generate_wake_chime_wav(rate: int = SAMPLE_RATE) -> bytes:
@@ -478,6 +575,8 @@ class HardwareAudioController:
         self._active_output: str = ""
         self._current_rms: float = 0.0
         self._peak_rms: float = 0.0
+        self._current_kws_rms: float = 0.0
+        self._peak_kws_rms: float = 0.0
         self._vad_mode: str = "silero_vad"
         self._vad_version: str = ""
         self._current_vad_prob: float = 0.0
@@ -653,6 +752,8 @@ class HardwareAudioController:
             "output_device": self._active_output,
             "current_rms": round(self._current_rms, 1),
             "peak_rms": round(self._peak_rms, 1),
+            "current_kws_rms": round(self._current_kws_rms, 1),
+            "peak_kws_rms": round(self._peak_kws_rms, 1),
             "vad": {
                 "mode": self._vad_mode,
                 "version": self._vad_version,
@@ -735,28 +836,21 @@ class HardwareAudioController:
         dual_role: str = "speech",
     ) -> bytes:
         """Record a fixed-duration 16kHz mono WAV clip from the selected microphone."""
-        if shutil.which("parecord") is None:
-            raise RuntimeError("未找到系统录音工具 parecord（pulseaudio-utils）。")
         ch_mode = (input_channel or "mono").strip().lower()
         if ch_mode == "6ch":
-            await asyncio.to_thread(ensure_respeaker_pro_audio_profile)
+            prep = await asyncio.to_thread(ensure_respeaker_6ch_alsa_mode)
             await asyncio.to_thread(configure_respeaker_6ch_mode)
-        in_dev, _ = await asyncio.to_thread(self.resolve_devices, input_device, "auto")
+            in_dev = str(prep.get("alsa_device") or "")
+            if not in_dev:
+                in_dev, _ = await asyncio.to_thread(self.resolve_devices, input_device, "auto")
+        else:
+            if shutil.which("parecord") is None:
+                raise RuntimeError("未找到系统录音工具 parecord（pulseaudio-utils）。")
+            in_dev, _ = await asyncio.to_thread(self.resolve_devices, input_device, "auto")
         capture_channels = (
             USB_6CH_CHANNELS if ch_mode == "6ch" else (2 if ch_mode in ("left", "right", "dual") else CHANNELS)
         )
-        cmd = [
-            "parecord",
-            "--raw",
-            "--latency-msec=100",
-            "--format=s16le",
-            f"--rate={SAMPLE_RATE}",
-            f"--channels={capture_channels}",
-        ]
-        if capture_channels == USB_6CH_CHANNELS:
-            cmd.append("--channel-map=aux0,aux1,aux2,aux3,aux4,aux5")
-        if in_dev:
-            cmd.append(f"--device={in_dev}")
+        cmd = _build_capture_cmd(capture_channels=capture_channels, in_dev=in_dev, latency_msec=30 if ch_mode == "6ch" else 100)
 
         target_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * capture_channels * max(0.5, min(15.0, duration_sec)))
         proc = await asyncio.create_subprocess_exec(
@@ -780,11 +874,15 @@ class HardwareAudioController:
             await proc.communicate()
         if capture_channels == USB_6CH_CHANNELS:
             if dual_role == "kws":
-                # Prefer Delay-and-Sum via IPDnet2 when available, otherwise CH3 linear AEC residual
+                # Stream in 30ms frames through Delay-and-Sum + IPDnet2 to match live loop
                 try:
                     proc6 = self._create_6ch_processor(None)
                     if proc6 is not None:
-                        pcm = proc6.process_frame(raw_pcm).kws_pcm
+                        step_b = FRAME_BYTES * USB_6CH_CHANNELS
+                        out_buf = bytearray()
+                        for off in range(0, len(raw_pcm), step_b):
+                            out_buf.extend(proc6.process_frame(raw_pcm[off : off + step_b]).kws_pcm)
+                        pcm = bytes(out_buf)
                     else:
                         pcm = extract_6ch_channel_pcm16(raw_pcm, 2)
                 except Exception:
@@ -940,15 +1038,23 @@ class HardwareAudioController:
         in_channel = str(getattr(cfg, "audio_input_channel", "mono") or "mono").strip().lower()
         if in_channel not in ("mono", "left", "right", "dual", "6ch"):
             in_channel = "mono"
+        alsa_6ch_dev = ""
         if in_channel == "6ch":
-            pw_res = await asyncio.to_thread(ensure_respeaker_pro_audio_profile)
+            pw_res = await asyncio.to_thread(
+                ensure_respeaker_6ch_alsa_mode,
+                vid=cfg.doa_usb_vid,
+                pid=cfg.doa_usb_pid,
+            )
             usb_res = await asyncio.to_thread(
                 configure_respeaker_6ch_mode,
                 vid=cfg.doa_usb_vid,
                 pid=cfg.doa_usb_pid,
             )
-            logger.info("ReSpeaker 6ch hardware prep: pipewire=%s usb=%s", pw_res, usb_res)
+            alsa_6ch_dev = str(pw_res.get("alsa_device") or "")
+            logger.info("ReSpeaker 6ch hardware prep: alsa_pipewire=%s usb=%s", pw_res, usb_res)
         in_dev, out_dev = self.resolve_devices(cfg.audio_input_device, cfg.audio_output_device)
+        if in_channel == "6ch" and alsa_6ch_dev and shutil.which("arecord") is not None:
+            in_dev = alsa_6ch_dev
         self._active_input = in_dev
         self._active_input_channel = in_channel
         self._active_output = out_dev
@@ -1011,18 +1117,7 @@ class HardwareAudioController:
             USB_6CH_CHANNELS if ch_mode == "6ch" else (2 if ch_mode in ("left", "right", "dual") else CHANNELS)
         )
         read_frame_bytes = FRAME_BYTES * capture_channels
-        cmd = [
-            "parecord",
-            "--raw",
-            "--latency-msec=30",
-            "--format=s16le",
-            f"--rate={SAMPLE_RATE}",
-            f"--channels={capture_channels}",
-        ]
-        if capture_channels == USB_6CH_CHANNELS:
-            cmd.append("--channel-map=aux0,aux1,aux2,aux3,aux4,aux5")
-        if in_dev:
-            cmd.append(f"--device={in_dev}")
+        cmd = _build_capture_cmd(capture_channels=capture_channels, in_dev=in_dev, latency_msec=30)
 
         announce_queue: asyncio.Queue[tuple[str, str, str | None, str]] = asyncio.Queue(maxsize=32)
         playback_lock = asyncio.Lock()
@@ -1749,6 +1844,8 @@ class HardwareAudioController:
             self._processor_6ch = processor_6ch
             self._doa_source = "ipdnet2_onnx" if processor_6ch is not None else "respeaker_usb"
             last_doa_publish_mono = 0.0
+            last_doa_log_mono = 0.0
+            last_kws_log_mono = 0.0
             recent_active_doa_reading: ReSpeakerDoaReading | None = None
             recent_active_doa_mono = 0.0
             utterance_doa_reading: ReSpeakerDoaReading | None = None
@@ -1797,6 +1894,26 @@ class HardwareAudioController:
                 rms = pcm16_rms(frame)
                 self._current_rms = rms
                 self._peak_rms = max(self._peak_rms * 0.96, rms)
+                kws_rms = pcm16_rms(kws_frame)
+                self._current_kws_rms = kws_rms
+                self._peak_kws_rms = max(self._peak_kws_rms * 0.96, kws_rms)
+                if (
+                    ch_mode == "6ch"
+                    and processor_6ch is not None
+                    and processor_6ch.last_step is not None
+                    and processor_6ch.last_step.speech_detected
+                    and (time.monotonic() - last_doa_log_mono) >= 0.5
+                ):
+                    last_doa_log_mono = time.monotonic()
+                    st_d = processor_6ch.last_step
+                    logger.info(
+                        "[6ch DOA] azi=%.1f° mse=%.3f ch1_rms=%.1f kws_rms=%.1f steer=%s",
+                        st_d.adjusted_azi_deg,
+                        st_d.mse,
+                        rms,
+                        kws_rms,
+                        None if processor_6ch.last_reading is None else processor_6ch.last_reading.doa_deg,
+                    )
 
                 threshold = max(80.0, float(cfg.vad_rms_threshold))
                 silence_limit = max(6, int(float(cfg.vad_silence_sec) * 1000 / FRAME_MS))
@@ -1890,8 +2007,19 @@ class HardwareAudioController:
                             match = await asyncio.to_thread(wake_provider.detect_audio_chunk, chunk)
                             if match.scores:
                                 self._last_wake_scores = match.scores
-                                top_live = max(match.scores.values())
+                                top_name, top_live = max(match.scores.items(), key=lambda kv: kv[1])
                                 self._peak_wake_score = max(self._peak_wake_score * 0.94, top_live)
+                                if top_live >= 0.08 and (time.monotonic() - last_kws_log_mono) >= 0.4:
+                                    last_kws_log_mono = time.monotonic()
+                                    logger.info(
+                                        "[KWS] %s=%.4f (thr=%.2f, ch1_rms=%.1f, kws_rms=%.1f, ch=%s)",
+                                        top_name,
+                                        top_live,
+                                        match.threshold,
+                                        rms,
+                                        kws_rms,
+                                        ch_mode,
+                                    )
                             if match.detected:
                                 self._wake_count += 1
                                 self._awake_until_mono = time.monotonic() + float(
