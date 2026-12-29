@@ -2032,7 +2032,18 @@ class HardwareAudioController:
                             self._set_state("awaiting_wake")
 
                     now_mono = time.monotonic()
-                    need_oww = not in_speech and (playing or now_mono >= self._awake_until_mono)
+                    use_doa_barge_active = (
+                        ch_mode == "6ch"
+                        and processor_6ch is not None
+                        and bool(getattr(cfg, "doa_barge_in_enabled", True))
+                    )
+                    # During active-conversation playback in 6ch DOA-barge-in mode, the user is ALREADY
+                    # awake and IPDnet2 DOA handles 360-deg speech interruption; skip KWS while awake
+                    # playback runs so low-threshold KWS (e.g. 0.30) never false-triggers on TTS echo.
+                    need_oww = not in_speech and (
+                        (playing and (not use_doa_barge_active or now_mono >= self._awake_until_mono))
+                        or now_mono >= self._awake_until_mono
+                    )
                     if need_oww:
                         oww_buf.extend(kws_frame)
                         while len(oww_buf) >= OWW_CHUNK_BYTES:
@@ -2055,6 +2066,29 @@ class HardwareAudioController:
                                         ch_mode,
                                     )
                             if match.detected:
+                                wake_doa: int | None = None
+                                if (
+                                    ch_mode == "6ch"
+                                    and recent_active_doa_reading is not None
+                                    and (time.monotonic() - recent_active_doa_mono) <= 1.2
+                                    and recent_active_doa_reading.adjusted_doa_deg is not None
+                                ):
+                                    wake_doa = int(recent_active_doa_reading.adjusted_doa_deg)
+                                # During 6ch playback (e.g. proactive announcement while asleep), reject
+                                # low-confidence KWS hits (< 0.55) if IPDnet2 DOA saw no human speech.
+                                if (
+                                    playing
+                                    and ch_mode == "6ch"
+                                    and processor_6ch is not None
+                                    and wake_doa is None
+                                    and match.score < 0.55
+                                ):
+                                    logger.info(
+                                        "Suppressed playback KWS echo false-wake: %s=%.4f (no IPDnet2 DOA speech)",
+                                        match.model_name,
+                                        match.score,
+                                    )
+                                    continue
                                 self._wake_count += 1
                                 self._awake_until_mono = time.monotonic() + float(
                                     cfg.wake_word_session_timeout_sec
@@ -2063,14 +2097,6 @@ class HardwareAudioController:
                                 self._last_wake_score = match.score
                                 self._peak_wake_score = max(self._peak_wake_score, match.score)
                                 self._last_wake_at = time.time()
-                                wake_doa: int | None = None
-                                if (
-                                    ch_mode == "6ch"
-                                    and recent_active_doa_reading is not None
-                                    and (time.monotonic() - recent_active_doa_mono) <= 1.5
-                                    and recent_active_doa_reading.adjusted_doa_deg is not None
-                                ):
-                                    wake_doa = int(recent_active_doa_reading.adjusted_doa_deg)
                                 self._last_wake_doa_deg = wake_doa
                                 acquired_leases = []
                                 if cfg.barge_in_enabled:

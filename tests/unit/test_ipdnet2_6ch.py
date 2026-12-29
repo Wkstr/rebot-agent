@@ -310,12 +310,13 @@ async def test_6ch_listen_loop_routes_ds_to_kws_ch1_to_stt_and_ipdnet2_doa_barge
         assert turns_received[0]["doa_deg"] == 55
 
         # 3a. During TTS playback: loud CH1 residual echo (amp=3000) WITHOUT IPDnet2 human speech
-        #     on CH3..6 (amp=200 < DOA thresh) MUST NOT self-interrupt playback!
+        #     on CH3..6 (amp=200 < DOA thresh) MUST NOT self-interrupt playback via VAD or KWS!
         echo_only_6ch = _frame6(3000, 200, FRAME_BYTES // 2) * 10
         reader.feed_data(echo_only_6ch)
         await asyncio.sleep(0.15)
         assert barge_interrupted is False
         assert hw._doa_barge_in_count == 0
+        assert hw._wake_count == 1
 
         # 3b. During TTS playback: non-wake-word speech ("停一下") has CH1 heavily AES-ducked (amp=50 < VAD 450)
         #     and does NOT trigger KWS (amp=3000 < KWS 0.13*32768=4260),
