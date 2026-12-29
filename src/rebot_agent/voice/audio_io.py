@@ -940,6 +940,8 @@ class HardwareAudioController:
             angle_offset_deg=offset,
             flip_sign=flip,
             mse_thresh=mse_th,
+            speech_source=str(getattr(cfg, "audio_6ch_speech_source", "ds") or "ds") if cfg is not None else "ds",
+            speech_gain=float(getattr(cfg, "audio_6ch_speech_gain", 3.5)) if cfg is not None else 3.5,
         )
 
     @property
@@ -1600,7 +1602,11 @@ class HardwareAudioController:
 
                 if not turn["woken"]:
                     if not turn["transcript"]:
-                        self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
+                        logger.info(
+                            "Empty STT transcript in voice turn; returning silently to %s.",
+                            idle_listen_state(),
+                        )
+                        self._set_state(idle_listen_state())
                     return
 
                 turn_woken = True
@@ -1680,11 +1686,17 @@ class HardwareAudioController:
 
                 text = (stt_res.text or "").strip() if stt_res is not None else ""
                 if stt_res is not None and not text:
+                    logger.info(
+                        "STT returned empty transcript (pcm_bytes=%d, rms=%.1f); returning silently to %s.",
+                        len(pcm),
+                        pcm16_rms(pcm),
+                        idle_listen_state(),
+                    )
                     if doa_read_task is not None and not doa_read_task.done():
                         with contextlib.suppress(TimeoutError, Exception):
                             await asyncio.wait_for(asyncio.shield(doa_read_task), timeout=0.5)
                     if not has_active_turn() or len(stt_tasks) <= 1:
-                        self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
+                        self._set_state(idle_listen_state())
                     return
 
                 cfg = voice_pipeline.config
@@ -1813,11 +1825,13 @@ class HardwareAudioController:
             onset_hits = 0
             active_speech_frames = 0
             silence_frames = 0
+            barge_in_grace_frames = 0
             live_stt_sent_bytes = 0
             live_stt_failed = False
             tail_keep_frames = 8  # ~240ms tail so soft Chinese final syllables aren't clipped
             max_speech_frames = int(12.0 * 1000 / FRAME_MS)
             min_speech_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * 0.35)
+            min_active_speech_frames = 5  # ~150ms of actual speech frames required before STT
 
             def reset_vad_stream(provider: Any) -> None:
                 nonlocal vad_stream_dirty
@@ -1940,12 +1954,13 @@ class HardwareAudioController:
                     last_doa_log_mono = time.monotonic()
                     st_d = processor_6ch.last_step
                     logger.info(
-                        "[6ch DOA] azi=%.1f° mse=%.3f ch1_rms=%.1f kws_rms=%.1f ref_rms=%.1f playing=%s",
+                        "[6ch DOA] azi=%.1f° mse=%.3f ch1_rms=%.1f speech_rms=%.1f kws_rms=%.1f ref_rms=%.1f playing=%s",
                         st_d.adjusted_azi_deg,
                         st_d.mse,
+                        res6.ch1_rms,
                         rms,
                         kws_rms,
-                        res6.ref_rms if ch_mode == "6ch" and processor_6ch is not None else 0.0,
+                        res6.ref_rms,
                         playing,
                     )
 
@@ -2006,6 +2021,7 @@ class HardwareAudioController:
                     onset_hits = 0
                     active_speech_frames = 0
                     silence_frames = 0
+                    barge_in_grace_frames = 0
                     live_stt_sent_bytes = 0
                     live_stt_failed = False
                     continue
@@ -2120,6 +2136,7 @@ class HardwareAudioController:
                                 onset_hits = 0
                                 active_speech_frames = 0
                                 silence_frames = 0
+                                barge_in_grace_frames = 0
                                 live_stt_sent_bytes = 0
                                 live_stt_failed = False
                                 reply_text = str(cfg.wake_word_reply_text or "").strip()
@@ -2276,8 +2293,9 @@ class HardwareAudioController:
                                 )
                             onset_hits = 0
                             in_speech = True
-                            active_speech_frames = 3
+                            active_speech_frames = 5 if doa_barge_triggered else 3
                             silence_frames = 0
+                            barge_in_grace_frames = 14 if doa_barge_triggered else 0
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
                             speech_buf = bytearray(b"".join(pre_roll))
@@ -2305,6 +2323,7 @@ class HardwareAudioController:
                                 utterance_doa_reading = recent_active_doa_reading
                             active_speech_frames = onset_hits
                             silence_frames = 0
+                            barge_in_grace_frames = 0
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
                             speech_buf = bytearray(b"".join(pre_roll))
@@ -2319,8 +2338,12 @@ class HardwareAudioController:
                         else (rms < threshold * 0.60)
                     )
                     if is_silence_frame:
-                        silence_frames += 1
+                        if barge_in_grace_frames > 0:
+                            barge_in_grace_frames -= 1
+                        else:
+                            silence_frames += 1
                     else:
+                        barge_in_grace_frames = 0
                         silence_frames = 0
                         active_speech_frames += 1
 
@@ -2349,6 +2372,7 @@ class HardwareAudioController:
                         # Keep ~240ms of trailing audio so quiet final syllables aren't clipped.
                         trim_bytes = max(0, silence_frames - tail_keep_frames) * FRAME_BYTES
                         utterance_pcm = bytes(speech_buf[: len(speech_buf) - trim_bytes])
+                        captured_active_frames = active_speech_frames
                         speech_buf.clear()
                         pre_roll.clear()
                         reset_vad_stream(vad_provider)
@@ -2356,9 +2380,15 @@ class HardwareAudioController:
                         onset_hits = 0
                         active_speech_frames = 0
                         silence_frames = 0
+                        barge_in_grace_frames = 0
                         live_stt_sent_bytes = 0
                         live_stt_failed = False
-                        if len(utterance_pcm) >= min_speech_bytes:
+                        utterance_rms = pcm16_rms(utterance_pcm)
+                        if (
+                            len(utterance_pcm) >= min_speech_bytes
+                            and captured_active_frames >= min_active_speech_frames
+                            and utterance_rms >= 80.0
+                        ):
                             # Use captured IPDnet2 utterance DOA in 6ch mode; otherwise poll ReSpeaker USB once.
                             doa_read_task: asyncio.Task[ReSpeakerDoaReading] | None = None
                             if cfg.doa_enabled:

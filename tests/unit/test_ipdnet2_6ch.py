@@ -395,3 +395,107 @@ def test_real_67mm_ipdnet2_onnx_model_loads_and_infers_if_present() -> None:
     assert 0.0 <= step.raw_azi_deg < 360.0
     assert step.speech_detected is False
     assert step.mse > engine.mse_thresh
+
+
+def test_6ch_processor_ds_speech_source_survives_crushed_ch1_and_soft_clips() -> None:
+    """Verify default `ds` speech routing delivers boosted D&S audio even if CH1 (8,0) is muted by AES/NS."""
+    eng = _FakeDoaEngine(active_rms_thresh=0.05, raw_azi_deg=0.0)
+    proc_ds = ReSpeaker6ChProcessor(eng, speech_source="ds", speech_gain=3.5)
+    proc_ch1 = ReSpeaker6ChProcessor(_FakeDoaEngine(active_rms_thresh=0.05, raw_azi_deg=0.0), speech_source="ch1")
+
+    # CH1 completely crushed to 0 (simulating XVF3800 NS/AES during mechanical arm motion), CH3..6 active
+    arr = np.zeros((1600, 6), dtype=np.int16)
+    t = np.arange(1600, dtype=np.float32) / SAMPLE_RATE
+    tone = (np.sin(2.0 * np.pi * 600.0 * t) * 2000.0).astype(np.int16)
+    arr[:, 2:6] = tone[:, None]
+    raw = arr.tobytes()
+
+    # Feed 2 chunks so streaming STFT overlap-add reaches steady state
+    proc_ds.process_frame(raw)
+    res_ds = proc_ds.process_frame(raw)
+    proc_ch1.process_frame(raw)
+    res_ch1 = proc_ch1.process_frame(raw)
+
+    ds_speech = np.frombuffer(res_ds.speech_pcm, dtype=np.int16).astype(np.float32)
+    ds_kws = np.frombuffer(res_ds.kws_pcm, dtype=np.int16).astype(np.float32)
+    ch1_speech = np.frombuffer(res_ch1.speech_pcm, dtype=np.int16).astype(np.float32)
+
+    assert res_ds.ch1_rms == pytest.approx(0.0)
+    assert float(np.sqrt(np.mean(ch1_speech ** 2))) == pytest.approx(0.0)
+    # D&S speech is ~3.5x stronger than raw D&S KWS and completely unaffected by CH1=0
+    assert float(np.sqrt(np.mean(ds_speech ** 2))) > float(np.sqrt(np.mean(ds_kws ** 2))) * 2.5
+
+
+@pytest.mark.asyncio
+async def test_empty_stt_and_short_glitch_do_not_set_error_banner(monkeypatch) -> None:
+    """Short noise glitches are dropped before STT, and empty STT transcripts never set `_last_error`."""
+    reader = asyncio.StreamReader()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = reader
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    transcribe_calls = 0
+    stt_done = asyncio.Event()
+
+    async def fake_transcribe(_wav_bytes: bytes):
+        nonlocal transcribe_calls
+        transcribe_calls += 1
+        stt_done.set()
+        return SimpleNamespace(text="")
+
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=False,
+        audio_input_channel="mono",
+        doa_enabled=False,
+        hardware_playback_enabled=False,
+    )
+    pipeline = SimpleNamespace(
+        config=cfg,
+        transcribe=fake_transcribe,
+    )
+
+    hw = HardwareAudioController(Mock())
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "sess_empty_stt", input_channel="mono")
+    )
+
+    def _mono(amp: int, n_frames: int) -> bytes:
+        return np.full((FRAME_BYTES // 2) * n_frames, amp, dtype=np.int16).tobytes()
+
+    try:
+        # 1. Brief 2-frame noise blip (< min_active_speech_frames=5) -> silently dropped, 0 STT calls
+        reader.feed_data(_mono(2000, 2) + _mono(0, 14))
+        await asyncio.sleep(0.15)
+        assert transcribe_calls == 0
+        assert hw._last_error == ""
+
+        # 2. Longer speech-like noise whose STT returns "" -> returns cleanly to listening with NO error!
+        reader.feed_data(_mono(2000, 12) + _mono(0, 14))
+        await asyncio.wait_for(stt_done.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        assert transcribe_calls == 1
+        assert hw._last_error == ""
+        assert hw._state == "listening"
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task

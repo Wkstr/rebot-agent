@@ -369,10 +369,11 @@ class Frame6ChResult:
     doa_reading: ReSpeakerDoaReading | None
     doa_speech_streak: int
     steer_deg: float | None
+    ch1_rms: float = 0.0
 
 
 class ReSpeaker6ChProcessor:
-    """Unified 6-channel soft-splitter: CH1 -> VAD/STT, CH3..6 -> IPDnet2 DOA + D&S -> KWS."""
+    """Unified 6-channel soft-splitter: CH3..6 -> IPDnet2 DOA + D&S -> KWS & VAD/STT (or CH1)."""
 
     def __init__(
         self,
@@ -382,6 +383,8 @@ class ReSpeaker6ChProcessor:
         angle_offset_deg: float = 0.0,
         flip_sign: bool = False,
         mse_thresh: float | None = None,
+        speech_source: str = "ds",
+        speech_gain: float = 3.5,
     ) -> None:
         self.doa_engine = doa_engine
         self.beamformer = StreamingDelayAndSum(mic_pos=doa_engine.mic_pos)
@@ -389,6 +392,9 @@ class ReSpeaker6ChProcessor:
         self.angle_offset_deg = float(angle_offset_deg)
         self.flip_sign = bool(flip_sign)
         self.mse_thresh = mse_thresh
+        src = str(speech_source or "ds").strip().lower()
+        self.speech_source = "ch1" if src == "ch1" else "ds"
+        self.speech_gain = max(0.5, min(12.0, float(speech_gain)))
 
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
@@ -471,7 +477,8 @@ class ReSpeaker6ChProcessor:
             return Frame6ChResult(b"", b"", 0.0, None, None, self._doa_speech_streak, None)
 
         arr = np.frombuffer(raw_6ch_pcm16[:usable], dtype=np.int16).reshape(-1, USB_6CH_CHANNELS)
-        speech_pcm = np.ascontiguousarray(arr[:, 0]).tobytes()
+        ch1_col = arr[:, 0].astype(np.float32)
+        ch1_rms = float(np.sqrt(np.mean(ch1_col * ch1_col))) if len(ch1_col) else 0.0
         ref_col = arr[:, 1].astype(np.float32)
         ref_rms = float(np.sqrt(np.mean(ref_col * ref_col))) if len(ref_col) else 0.0
 
@@ -523,6 +530,12 @@ class ReSpeaker6ChProcessor:
 
         kws_f32 = self.beamformer.process(raw4_f32, steer_deg)
         kws_i16 = np.round(np.clip(kws_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+        if self.speech_source == "ds":
+            speech_f32 = np.tanh(kws_f32 * self.speech_gain)
+            speech_i16 = np.round(np.clip(speech_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+            speech_pcm = speech_i16.tobytes()
+        else:
+            speech_pcm = np.ascontiguousarray(arr[:, 0]).tobytes()
         return Frame6ChResult(
             speech_pcm=speech_pcm,
             kws_pcm=kws_i16.tobytes(),
@@ -531,4 +544,5 @@ class ReSpeaker6ChProcessor:
             doa_reading=latest_reading,
             doa_speech_streak=self._doa_speech_streak,
             steer_deg=steer_deg,
+            ch1_rms=ch1_rms,
         )

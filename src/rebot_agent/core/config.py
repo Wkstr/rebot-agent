@@ -287,7 +287,9 @@ class VoiceConfig(BaseModel):
     stt_api_key_ref: str = "VOICE_STT_API_KEY"
     tts_api_key_ref: str = "VOICE_TTS_API_KEY"
     audio_input_device: str = "auto"
-    audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH1->VAD/STT, CH3..6->IPDnet2 DOA + D&S->KWS)
+    audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH3..6->IPDnet2 DOA + D&S->KWS & VAD/STT)
+    audio_6ch_speech_source: str = "ds"  # ds (4-mic IPDnet2 D&S + soft gain) | ch1 (XVF3800 8,0 processed)
+    audio_6ch_speech_gain: float = Field(default=3.5, ge=0.5, le=12.0)
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)
