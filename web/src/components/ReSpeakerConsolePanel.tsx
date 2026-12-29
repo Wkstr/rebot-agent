@@ -378,7 +378,10 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
               <text x="50" y="90" textAnchor="middle" fill="#94a3b8" fontSize="8">180°</text>
               <text x="15" y="53" textAnchor="middle" fill="#94a3b8" fontSize="8">270°</text>
               {doaAngle !== null && (
-                <g transform={`rotate(${doaAngle} 50 50)`}>
+                <g
+                  transform={`rotate(${doaAngle} 50 50)`}
+                  opacity={activeDoa?.speech_detected ? 1 : 0.45}
+                >
                   <line
                     x1="50"
                     y1="50"
@@ -412,14 +415,19 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
                         : "bg-slate-800 text-slate-400 border border-slate-700"
                     }`}
                   >
-                    {activeDoa.speech_detected ? "人声活跃" : "静默"}
+                    {activeDoa.speech_detected ? "人声活跃" : doaAngle !== null ? "保持" : "静默"}
                   </span>
                 )}
               </div>
               {activeDoa?.available ? (
                 <div className="space-y-0.5 text-slate-400">
                   <div>
-                    原始角度: <span className="font-mono text-slate-300">{activeDoa.doa_deg}°</span>
+                    原始角度:{" "}
+                    <span className="font-mono text-slate-300">
+                      {activeDoa.doa_deg !== null && activeDoa.doa_deg !== undefined
+                        ? `${activeDoa.doa_deg}°`
+                        : "--°"}
+                    </span>
                     {activeDoa.firmware_version ? ` · FW ${activeDoa.firmware_version}` : ""}
                   </div>
                   {activeDoa.vendor_id && (

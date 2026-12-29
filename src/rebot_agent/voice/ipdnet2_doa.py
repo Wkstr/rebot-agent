@@ -451,6 +451,9 @@ class ReSpeaker6ChProcessor:
         self._recent_steps: deque[tuple[float, float, bool]] = deque(maxlen=12)
         self._last_active_raw_deg: float | None = None
         self._last_active_mono: float = 0.0
+        self._smoothed_raw_deg: float | None = None
+        self._smoothed_adj_deg: float | None = None
+        self._smooth_alpha: float = 0.35
         self._last_step: IPDnet2DoaStep | None = None
         self._last_reading: ReSpeakerDoaReading | None = None
 
@@ -544,8 +547,17 @@ class ReSpeaker6ChProcessor:
         self._recent_steps.clear()
         self._last_active_raw_deg = None
         self._last_active_mono = 0.0
+        self._smoothed_raw_deg = None
+        self._smoothed_adj_deg = None
         self._last_step = None
         self._last_reading = None
+
+    @staticmethod
+    def _circular_ema(prev_deg: float | None, new_deg: float, alpha: float) -> float:
+        if prev_deg is None or alpha >= 1.0:
+            return float(new_deg) % 360.0
+        delta = ((float(new_deg) - float(prev_deg) + 180.0) % 360.0) - 180.0
+        return (float(prev_deg) + float(alpha) * delta) % 360.0
 
     def process_frame(
         self,
@@ -587,20 +599,42 @@ class ReSpeaker6ChProcessor:
             latest_step = step
             self._last_step = step
             self._recent_steps.append((step.adjusted_azi_deg, step.mse, step.speech_detected))
+            step_now = time.monotonic()
             if step.speech_detected:
+                # Snap immediately on fresh utterance (>0.8s silence) or confident new speaker jump (>35°);
+                # otherwise apply circular EMA smoothing to suppress ±3-5° frame jitter without wraparound jump.
+                stale = self._smoothed_raw_deg is None or (step_now - self._last_active_mono) > 0.8
+                raw_jump = (
+                    abs(((step.raw_azi_deg - self._smoothed_raw_deg + 180.0) % 360.0) - 180.0)
+                    if self._smoothed_raw_deg is not None
+                    else 0.0
+                )
+                alpha = 1.0 if (stale or (raw_jump > 35.0 and step.mse < 0.14)) else self._smooth_alpha
+                self._smoothed_raw_deg = self._circular_ema(self._smoothed_raw_deg, step.raw_azi_deg, alpha)
+                self._smoothed_adj_deg = map_doa_angle(
+                    self._smoothed_raw_deg, offset_deg=use_offset, flip_sign=use_flip
+                )
                 self._doa_speech_streak += 1
-                self._last_active_raw_deg = step.raw_azi_deg
-                self._last_active_mono = time.monotonic()
+                self._last_active_raw_deg = self._smoothed_raw_deg
+                self._last_active_mono = step_now
             else:
                 self._doa_speech_streak = 0
 
+            # Hold last valid smoothed speech angle during silence (just like realtime_compare --plot
+            # and hardware ReSpeaker DOA_VALUE) so the UI compass never flashes random noise angles.
+            eff_thresh = self.doa_engine.mse_thresh if use_thresh is None else float(use_thresh)
+            disp_raw = round(self._smoothed_raw_deg) % 360 if self._smoothed_raw_deg is not None else None
+            disp_adj = round(self._smoothed_adj_deg) % 360 if self._smoothed_adj_deg is not None else None
+            active_tracks = [round(a, 1) for a, m in step.tracks if m < eff_thresh]
+            if not active_tracks and disp_raw is not None:
+                active_tracks = [float(disp_raw)]
             latest_reading = ReSpeakerDoaReading(
                 available=True,
-                doa_deg=round(step.raw_azi_deg) % 360,
-                adjusted_doa_deg=round(step.adjusted_azi_deg) % 360,
+                doa_deg=disp_raw,
+                adjusted_doa_deg=disp_adj,
                 speech_detected=step.speech_detected,
-                azimuth_deg=[round(a, 1) for a, _ in step.tracks],
-                azimuth_rad=[round(math.radians(a), 4) for a, _ in step.tracks],
+                azimuth_deg=active_tracks,
+                azimuth_rad=[round(math.radians(a), 4) for a in active_tracks],
                 firmware_version=f"ipdnet2_onnx(mse={step.mse:.3f},{step.infer_ms:.1f}ms)",
                 error="",
             )

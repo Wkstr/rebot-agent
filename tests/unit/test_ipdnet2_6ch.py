@@ -833,3 +833,68 @@ async def test_wake_word_only_barge_in_mode_ignores_speech_and_allows_kws_interr
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await loop_task
+
+
+def test_6ch_doa_holds_last_speech_angle_in_silence_and_smooths_wraparound() -> None:
+    """DOA reading must not flash random noise angles during silence, and must smoothly track speech."""
+
+    class _SeqDoaEngine:
+        def __init__(self, seq: list[tuple[float, float, bool]]) -> None:
+            self.mic_pos = DEFAULT_67MM_MIC_POS.copy()
+            self.chunk_samples = 1600
+            self.mse_thresh = 0.23
+            self._seq = list(seq)
+            self._idx = 0
+
+        def reset_state(self) -> None:
+            self._idx = 0
+
+        def push_and_infer(
+            self,
+            _chunk_4ch: np.ndarray,
+            *,
+            angle_offset_deg: float = 0.0,
+            flip_sign: bool = False,
+            mse_thresh: float | None = None,
+        ) -> IPDnet2DoaStep:
+            raw, mse, det = self._seq[min(self._idx, len(self._seq) - 1)]
+            self._idx += 1
+            adj = ((-raw if flip_sign else raw) + float(angle_offset_deg)) % 360.0
+            return IPDnet2DoaStep(
+                raw_azi_deg=raw,
+                adjusted_azi_deg=adj,
+                mse=mse,
+                speech_detected=det,
+                infer_ms=1.0,
+                tracks=[(raw, mse)],
+            )
+
+    seq = [
+        (135.0, 0.40, False),  # initial silence noise -> should display None (no bogus jump)
+        (358.0, 0.05, True),   # speech onset -> snaps immediately to 358°
+        (2.0, 0.04, True),     # wraparound +4° -> circular EMA moves gently across 0° (359° or 0°)
+        (180.0, 0.39, False),  # silence noise -> MUST HOLD smoothed speech angle, NOT jump to 180°!
+        (45.0, 0.41, False),   # more silence noise -> MUST STILL HOLD!
+    ]
+    proc = ReSpeaker6ChProcessor(_SeqDoaEngine(seq))
+    dummy = np.zeros((1600, 6), dtype=np.int16).tobytes()
+
+    r0 = proc.process_frame(dummy).doa_reading
+    assert r0 is not None and r0.speech_detected is False
+    assert r0.doa_deg is None and r0.adjusted_doa_deg is None
+
+    r1 = proc.process_frame(dummy).doa_reading
+    assert r1 is not None and r1.speech_detected is True
+    assert r1.adjusted_doa_deg == 358
+
+    r2 = proc.process_frame(dummy).doa_reading
+    assert r2 is not None and r2.speech_detected is True
+    assert r2.adjusted_doa_deg in (359, 0)  # 358 + 0.35 * (+4) = 359.4 -> 359
+
+    r3 = proc.process_frame(dummy).doa_reading
+    assert r3 is not None and r3.speech_detected is False
+    assert r3.adjusted_doa_deg == r2.adjusted_doa_deg  # held cleanly, did NOT jump to 180!
+
+    r4 = proc.process_frame(dummy).doa_reading
+    assert r4 is not None and r4.speech_detected is False
+    assert r4.adjusted_doa_deg == r2.adjusted_doa_deg  # still held, did NOT jump to 45!
