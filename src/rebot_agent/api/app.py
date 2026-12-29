@@ -135,6 +135,10 @@ class VoiceConfigUpdateBody(BaseModel):
     doa_onnx_num_threads: int | None = Field(default=None, ge=1, le=8)
     doa_barge_in_enabled: bool | None = None
     doa_barge_in_frames: int | None = Field(default=None, ge=1, le=10)
+    doa_barge_in_mse_threshold: float | None = Field(default=None, ge=0.02, le=0.50)
+    doa_barge_in_max_spread_deg: float | None = Field(default=None, ge=5.0, le=180.0)
+    doa_barge_in_min_kws_rms: float | None = Field(default=None, ge=0.0, le=5000.0)
+    doa_barge_in_grace_sec: float | None = Field(default=None, ge=0.0, le=3.0)
     doa_usb_vid: int | None = None
     doa_usb_pid: int | None = None
     doa_poll_interval_sec: float | None = Field(default=None, ge=0.05, le=5.0)

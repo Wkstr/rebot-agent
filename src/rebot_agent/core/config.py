@@ -262,6 +262,10 @@ class VoiceConfig(BaseModel):
     doa_onnx_num_threads: int = Field(default=2, ge=1, le=8)
     doa_barge_in_enabled: bool = True
     doa_barge_in_frames: int = Field(default=3, ge=1, le=10)
+    doa_barge_in_mse_threshold: float = Field(default=0.15, ge=0.02, le=0.50)
+    doa_barge_in_max_spread_deg: float = Field(default=30.0, ge=5.0, le=180.0)
+    doa_barge_in_min_kws_rms: float = Field(default=80.0, ge=0.0, le=5000.0)
+    doa_barge_in_grace_sec: float = Field(default=0.40, ge=0.0, le=3.0)
     doa_usb_vid: int = 0x2886
     doa_usb_pid: int | None = None
     doa_poll_interval_sec: float = Field(default=0.25, ge=0.05, le=5.0)

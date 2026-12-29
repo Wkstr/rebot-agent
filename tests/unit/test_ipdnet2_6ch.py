@@ -255,6 +255,7 @@ async def test_6ch_listen_loop_routes_ds_to_kws_ch1_to_stt_and_ipdnet2_doa_barge
         doa_angle_offset_deg=10.0,
         doa_barge_in_enabled=True,
         doa_barge_in_frames=3,
+        doa_barge_in_grace_sec=0.0,
         barge_in_enabled=True,
         hardware_playback_enabled=True,
         playback_volume_percent=80,
@@ -329,6 +330,32 @@ async def test_6ch_listen_loop_routes_ds_to_kws_ch1_to_stt_and_ipdnet2_doa_barge
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await loop_task
+
+
+def test_barge_cluster_rejects_jumping_angles_and_high_mse_accepts_wraparound() -> None:
+    eng = _FakeDoaEngine()
+    proc = ReSpeaker6ChProcessor(eng)
+
+    # 1. Jumping angles (diffuse echo / noise) -> MUST NOT trigger
+    proc._recent_steps.extend([(10.0, 0.05, True), (140.0, 0.06, True), (260.0, 0.04, True)])
+    ok, _deg, _mse, spread = proc.eval_barge_cluster(required_frames=3, max_mse=0.15, max_spread_deg=30.0)
+    assert ok is False
+    assert spread > 100.0
+
+    # 2. High MSE (0.17 >= 0.15) -> MUST NOT trigger
+    proc.clear_barge_history()
+    proc._recent_steps.extend([(330.0, 0.08, True), (332.0, 0.09, True), (331.0, 0.17, True)])
+    ok, _deg, max_m, _sp = proc.eval_barge_cluster(required_frames=3, max_mse=0.15, max_spread_deg=30.0)
+    assert ok is False
+    assert max_m == pytest.approx(0.17)
+
+    # 3. Tight cluster across 0°/360° wraparound -> MUST trigger with accurate mean
+    proc.clear_barge_history()
+    proc._recent_steps.extend([(355.0, 0.03, True), (359.0, 0.04, True), (3.0, 0.05, True)])
+    ok, mean_deg, max_m, spread = proc.eval_barge_cluster(required_frames=3, max_mse=0.15, max_spread_deg=30.0)
+    assert ok is True
+    assert spread == pytest.approx(8.0, abs=0.1)
+    assert mean_deg is not None and (mean_deg >= 357.0 or mean_deg <= 1.0)
 
 
 def test_build_capture_cmd_uses_direct_alsa_arecord_for_6ch_hw(monkeypatch) -> None:

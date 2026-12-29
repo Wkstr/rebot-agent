@@ -1846,6 +1846,8 @@ class HardwareAudioController:
             last_doa_publish_mono = 0.0
             last_doa_log_mono = 0.0
             last_kws_log_mono = 0.0
+            prev_playing = False
+            playing_started_mono = 0.0
             recent_active_doa_reading: ReSpeakerDoaReading | None = None
             recent_active_doa_mono = 0.0
             utterance_doa_reading: ReSpeakerDoaReading | None = None
@@ -1853,6 +1855,15 @@ class HardwareAudioController:
             while self._listening:
                 raw_frame = await proc.stdout.readexactly(read_frame_bytes)
                 cfg = voice_pipeline.config
+                if playing and not prev_playing:
+                    playing_started_mono = time.monotonic()
+                    if processor_6ch is not None:
+                        processor_6ch.clear_barge_history()
+                prev_playing = playing
+                if playing and not wake_replying and self._awake_until_mono > 0.0:
+                    # Keep the active conversation window alive throughout long TTS replies
+                    # so natural speech barge-in never expires mid-story.
+                    refresh_awake_window()
                 doa_speech_streak = 0
                 if ch_mode == "6ch":
                     if processor_6ch is not None:
@@ -2131,15 +2142,27 @@ class HardwareAudioController:
                         and (not use_oww or time.monotonic() < self._awake_until_mono)
                     )
                     doa_barge_triggered = False
+                    doa_barge_info: tuple[float | None, float, float] = (None, 1.0, 360.0)
                     doa_barge_frames = max(1, int(getattr(cfg, "doa_barge_in_frames", 3)))
                     if (
                         allow_barge
                         and ch_mode == "6ch"
                         and processor_6ch is not None
                         and bool(getattr(cfg, "doa_barge_in_enabled", True))
-                        and doa_speech_streak >= doa_barge_frames
                     ):
-                        doa_barge_triggered = True
+                        grace_sec = float(getattr(cfg, "doa_barge_in_grace_sec", 0.40))
+                        min_kws_rms = float(getattr(cfg, "doa_barge_in_min_kws_rms", 80.0))
+                        max_mse = float(getattr(cfg, "doa_barge_in_mse_threshold", 0.15))
+                        max_spread = float(getattr(cfg, "doa_barge_in_max_spread_deg", 30.0))
+                        if (time.monotonic() - playing_started_mono) >= grace_sec and kws_rms >= min_kws_rms:
+                            ok_c, mean_deg, max_mse_c, spread_c = processor_6ch.eval_barge_cluster(
+                                required_frames=doa_barge_frames,
+                                max_mse=max_mse,
+                                max_spread_deg=max_spread,
+                            )
+                            if ok_c:
+                                doa_barge_triggered = True
+                                doa_barge_info = (mean_deg, max_mse_c, spread_c)
 
                     is_barge_speech = False
                     if allow_barge and not doa_barge_triggered:
@@ -2165,21 +2188,28 @@ class HardwareAudioController:
                             refresh_awake_window()
                             if doa_barge_triggered:
                                 self._doa_barge_in_count += 1
-                                step_cur = processor_6ch.last_step if processor_6ch is not None else None
+                                b_deg, b_mse, b_spread = doa_barge_info
+                                if processor_6ch is not None:
+                                    processor_6ch.clear_barge_history()
                                 utterance_doa_reading = recent_active_doa_reading
                                 logger.info(
-                                    "IPDnet2 DOA double-talk barge-in triggered (azi=%s, mse=%.3f, streak=%d)",
-                                    round(step_cur.adjusted_azi_deg, 1) if step_cur else None,
-                                    step_cur.mse if step_cur else -1.0,
-                                    doa_speech_streak,
+                                    "IPDnet2 DOA double-talk barge-in triggered "
+                                    "(azi=%s, spread=%.1f°, max_mse=%.3f, kws_rms=%.1f, frames=%d)",
+                                    round(b_deg, 1) if b_deg is not None else None,
+                                    b_spread,
+                                    b_mse,
+                                    kws_rms,
+                                    doa_barge_frames,
                                 )
                                 self._event_bus.publish_threadsafe(
                                     "voice.barge_in_triggered",
                                     {
                                         "source": "ipdnet2_doa",
-                                        "doa_deg": round(step_cur.adjusted_azi_deg) % 360 if step_cur else None,
-                                        "mse": round(step_cur.mse, 4) if step_cur else None,
-                                        "streak": doa_speech_streak,
+                                        "doa_deg": round(b_deg) % 360 if b_deg is not None else None,
+                                        "spread_deg": round(b_spread, 1),
+                                        "mse": round(b_mse, 4),
+                                        "kws_rms": round(kws_rms, 1),
+                                        "streak": doa_barge_frames,
                                         "session_id": session_id,
                                     },
                                     source="ipdnet2_doa",

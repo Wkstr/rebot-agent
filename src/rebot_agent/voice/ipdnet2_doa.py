@@ -13,6 +13,7 @@ import contextlib
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -391,6 +392,7 @@ class ReSpeaker6ChProcessor:
 
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
+        self._recent_steps: deque[tuple[float, float, bool]] = deque(maxlen=12)
         self._last_active_raw_deg: float | None = None
         self._last_active_mono: float = 0.0
         self._last_step: IPDnet2DoaStep | None = None
@@ -408,11 +410,49 @@ class ReSpeaker6ChProcessor:
     def last_step(self) -> IPDnet2DoaStep | None:
         return self._last_step
 
+    def clear_barge_history(self) -> None:
+        self._recent_steps.clear()
+        self._doa_speech_streak = 0
+
+    def eval_barge_cluster(
+        self,
+        *,
+        required_frames: int = 3,
+        max_mse: float = 0.15,
+        max_spread_deg: float = 30.0,
+    ) -> tuple[bool, float | None, float, float]:
+        """Check whether the last `required_frames` 100ms steps form a tight, high-confidence human speech cluster.
+
+        Returns:
+            (triggered, cluster_mean_deg, cluster_max_mse, cluster_spread_deg)
+        """
+        n_req = max(1, int(required_frames))
+        if len(self._recent_steps) < n_req:
+            return False, None, 1.0, 360.0
+        window = list(self._recent_steps)[-n_req:]
+        if not all(det and mse < float(max_mse) for _deg, mse, det in window):
+            return False, None, max(mse for _deg, mse, _det in window), 360.0
+
+        degs = [deg for deg, _mse, _det in window]
+        max_mse_val = max(mse for _deg, mse, _det in window)
+        # Circular pairwise spread (handles 359° <-> 1° wraparound cleanly)
+        spread = 0.0
+        for i in range(len(degs)):
+            for j in range(i + 1, len(degs)):
+                diff = abs(((degs[i] - degs[j] + 180.0) % 360.0) - 180.0)
+                if diff > spread:
+                    spread = diff
+        sin_m = sum(math.sin(math.radians(d)) for d in degs) / len(degs)
+        cos_m = sum(math.cos(math.radians(d)) for d in degs) / len(degs)
+        mean_deg = math.degrees(math.atan2(sin_m, cos_m)) % 360.0
+        return (spread <= float(max_spread_deg)), mean_deg, max_mse_val, spread
+
     def reset(self) -> None:
         self.doa_engine.reset_state()
         self.beamformer.reset()
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
+        self._recent_steps.clear()
         self._last_active_raw_deg = None
         self._last_active_mono = 0.0
         self._last_step = None
@@ -456,6 +496,7 @@ class ReSpeaker6ChProcessor:
             )
             latest_step = step
             self._last_step = step
+            self._recent_steps.append((step.adjusted_azi_deg, step.mse, step.speech_detected))
             if step.speech_detected:
                 self._doa_speech_streak += 1
                 self._last_active_raw_deg = step.raw_azi_deg
