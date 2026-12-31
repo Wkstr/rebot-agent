@@ -29,9 +29,9 @@ from rebot_agent.voice.audio_focus import (
     AudioFocusManager,
 )
 from rebot_agent.voice.ipdnet2_doa import (
+    USB_6CH_CHANNELS,
     IPDnet2ONNXDoaEngine,
     ReSpeaker6ChProcessor,
-    USB_6CH_CHANNELS,
     resolve_doa_model_path,
 )
 from rebot_agent.voice.providers import pcm16_rms
@@ -902,22 +902,21 @@ class HardwareAudioController:
                     proc.terminate()
             await proc.communicate()
         if capture_channels == USB_6CH_CHANNELS:
-            if dual_role == "kws":
-                # Stream in 30ms frames through Delay-and-Sum + IPDnet2 to match live loop
-                try:
-                    proc6 = self._create_6ch_processor(None)
-                    if proc6 is not None:
-                        step_b = FRAME_BYTES * USB_6CH_CHANNELS
-                        out_buf = bytearray()
-                        for off in range(0, len(raw_pcm), step_b):
-                            out_buf.extend(proc6.process_frame(raw_pcm[off : off + step_b]).kws_pcm)
-                        pcm = bytes(out_buf)
-                    else:
-                        pcm = extract_6ch_channel_pcm16(raw_pcm, 2)
-                except Exception:
-                    pcm = extract_6ch_channel_pcm16(raw_pcm, 2)
-            else:
-                pcm = extract_6ch_channel_pcm16(raw_pcm, 0)
+            # Stream in 30ms frames through 6ch processor to match live KWS / MVDR+PEM STT pipeline
+            fallback_ch = 2 if dual_role == "kws" else 0
+            try:
+                proc6 = self._create_6ch_processor(None)
+                if proc6 is not None:
+                    step_b = FRAME_BYTES * USB_6CH_CHANNELS
+                    out_buf = bytearray()
+                    for off in range(0, len(raw_pcm), step_b):
+                        res6 = proc6.process_frame(raw_pcm[off : off + step_b])
+                        out_buf.extend(res6.kws_pcm if dual_role == "kws" else res6.speech_pcm)
+                    pcm = bytes(out_buf)
+                else:
+                    pcm = extract_6ch_channel_pcm16(raw_pcm, fallback_ch)
+            except Exception:
+                pcm = extract_6ch_channel_pcm16(raw_pcm, fallback_ch)
         else:
             extract_target = ("right" if dual_role == "kws" else "left") if ch_mode == "dual" else ch_mode
             pcm = extract_channel_pcm16(raw_pcm, extract_target) if capture_channels == 2 else raw_pcm
@@ -929,7 +928,7 @@ class HardwareAudioController:
         model_spec = str(getattr(cfg, "doa_onnx_model_path", "") or "") if cfg is not None else ""
         model_path = resolve_doa_model_path(model_spec)
         if not model_path.is_file():
-            logger.warning("IPDnet2 ONNX DoA model not found at '%s'; 6ch DOA/D&S disabled.", model_path)
+            logger.warning("IPDnet2 ONNX DoA model not found at '%s'; 6ch DOA/MVDR disabled.", model_path)
             return None
         mse_th = getattr(cfg, "doa_mse_threshold", None) if cfg is not None else None
         num_threads = int(getattr(cfg, "doa_onnx_num_threads", 2)) if cfg is not None else 2
@@ -947,9 +946,14 @@ class HardwareAudioController:
             angle_offset_deg=offset,
             flip_sign=flip,
             mse_thresh=mse_th,
-            speech_source=str(getattr(cfg, "audio_6ch_speech_source", "ds") or "ds") if cfg is not None else "ds",
-            speech_gain=float(getattr(cfg, "audio_6ch_speech_gain", 3.5)) if cfg is not None else 3.5,
-            speech_hpf_hz=float(getattr(cfg, "audio_6ch_speech_hpf_hz", 120.0)) if cfg is not None else 120.0,
+            speech_source=(
+                str(getattr(cfg, "audio_6ch_speech_source", "mvdr_pem") or "mvdr_pem")
+                if cfg is not None
+                else "mvdr_pem"
+            ),
+            speech_gain=float(getattr(cfg, "audio_6ch_speech_gain", 4.5)) if cfg is not None else 4.5,
+            speech_hpf_hz=float(getattr(cfg, "audio_6ch_speech_hpf_hz", 90.0)) if cfg is not None else 90.0,
+            pem_floor=float(getattr(cfg, "audio_6ch_pem_floor", 0.28)) if cfg is not None else 0.28,
         )
 
     @property
@@ -1154,6 +1158,7 @@ class HardwareAudioController:
         announce_queue: asyncio.Queue[tuple[str, str, str | None, str]] = asyncio.Queue(maxsize=32)
         playback_lock = asyncio.Lock()
         fg_turn_lock = asyncio.Lock()
+        stt_save_lock = asyncio.Lock()
         latest_step_by_task: dict[str, str] = {}
         finished_tasks: set[str] = set()
         suppressed_cancel_tasks: set[str] = set()
@@ -1690,6 +1695,8 @@ class HardwareAudioController:
             wake_word: str | None,
             doa_read_task: asyncio.Task[ReSpeakerDoaReading] | None,
             active_live_stt: LiveSttSession | None,
+            raw_6ch_pcm: bytes = b"",
+            save_index: int = 0,
         ) -> None:
             """Layer-0 concurrent STT + post-listening DoA update + zero-LLM stop bypass + Layer-1 dispatch."""
             nonlocal active_fg_task, active_stop_task, stt_save_seq
@@ -1704,31 +1711,43 @@ class HardwareAudioController:
             duration_ms = int(round(len(pcm) / float(SAMPLE_RATE * SAMPLE_WIDTH) * 1000.0))
             used_live_stt = active_live_stt is not None
             saved_wav_path: Path | None = None
-            saved_index = 0
+            saved_6ch_path: Path | None = None
+            saved_index = save_index
             saved_wake_count = self._wake_count
             saved_ts_iso = datetime.now().isoformat(timespec="milliseconds")
             cfg_now = voice_pipeline.config
             rec_dir = _resolve_stt_session_dir(cfg_now)
             if rec_dir is not None:
-                stt_save_seq += 1
-                saved_index = stt_save_seq
+                if saved_index <= 0:
+                    stt_save_seq += 1
+                    saved_index = stt_save_seq
                 hms = datetime.now().strftime("%H%M%S")
                 fname = f"{saved_index:04d}_w{saved_wake_count:02d}_{hms}_{duration_ms}ms.wav"
                 saved_wav_path = rec_dir / fname
                 try:
-                    await asyncio.to_thread(_write_stt_wav_sync, saved_wav_path, wav_bytes)
+                    async with stt_save_lock:
+                        await asyncio.to_thread(_write_stt_wav_sync, saved_wav_path, wav_bytes)
+                        if ch_mode == "6ch" and raw_6ch_pcm:
+                            fname_6ch = fname.replace(".wav", "_6ch.wav")
+                            saved_6ch_path = rec_dir / fname_6ch
+                            wav_6ch_bytes = pcm_to_wav_bytes(
+                                raw_6ch_pcm, rate=SAMPLE_RATE, channels=USB_6CH_CHANNELS
+                            )
+                            await asyncio.to_thread(_write_stt_wav_sync, saved_6ch_path, wav_6ch_bytes)
                     self._stt_recording_dir = str(rec_dir)
                     self._stt_saved_count += 1
                     logger.info(
-                        "Saved STT audio #%d: %s (%dms, rms=%.1f)",
+                        "Saved STT audio #%d: %s (%dms, rms=%.1f%s)",
                         saved_index,
                         saved_wav_path,
                         duration_ms,
                         pcm_rms_val,
+                        f", raw6ch={saved_6ch_path.name}" if saved_6ch_path is not None else "",
                     )
                 except Exception as exc:
                     logger.warning("Failed to save STT audio to %s: %s", saved_wav_path, exc)
                     saved_wav_path = None
+                    saved_6ch_path = None
 
             stt_res = None
             stt_text_for_manifest = ""
@@ -1852,12 +1871,13 @@ class HardwareAudioController:
                         "wake_count": saved_wake_count,
                         "timestamp": saved_ts_iso,
                         "file": saved_wav_path.name,
+                        **({"file_6ch": saved_6ch_path.name} if saved_6ch_path is not None else {}),
                         "duration_ms": duration_ms,
                         "pcm_bytes": len(pcm),
                         "rms": round(pcm_rms_val, 1),
                         "channel_mode": ch_mode,
                         "speech_source": (
-                            str(getattr(voice_pipeline.config, "audio_6ch_speech_source", "ds") or "ds")
+                            str(getattr(voice_pipeline.config, "audio_6ch_speech_source", "mvdr_pem") or "mvdr_pem")
                             if ch_mode == "6ch"
                             else ch_mode
                         ),
@@ -1924,7 +1944,12 @@ class HardwareAudioController:
             self._record_proc = proc
             assert proc.stdout is not None
 
-            pre_roll: deque[bytes] = deque(maxlen=10)  # ~300ms pre-roll
+            retro_ms = int(getattr(voice_pipeline.config, "audio_6ch_retro_preroll_ms", 450))
+            retro_frames = max(0, int(round(retro_ms / FRAME_MS)))
+            pre_roll: deque[bytes] = deque(maxlen=10)  # ~300ms mono pre-roll
+            pre_roll_6ch: deque[bytes] = deque(maxlen=max(10, retro_frames))  # ~450ms raw 6ch pre-roll
+            utterance_raw_6ch = bytearray()
+            preroll_rebeamformed = False
             oww_buf = bytearray()
             loaded_wake_provider: Any = None
             loaded_vad_provider: Any = None
@@ -2011,7 +2036,7 @@ class HardwareAudioController:
                     # STT/LLM processing, and TTS playback so DOA barge-in never turns off
                     # mid-turn and KWS never re-arms during an active dialogue reply.
                     refresh_awake_window()
-                doa_speech_streak = 0
+                current_6ch_steer_deg: float | None = None
                 if ch_mode == "6ch":
                     if processor_6ch is not None:
                         res6 = await asyncio.to_thread(
@@ -2023,7 +2048,7 @@ class HardwareAudioController:
                         )
                         frame = res6.speech_pcm
                         kws_frame = res6.kws_pcm
-                        doa_speech_streak = res6.doa_speech_streak
+                        current_6ch_steer_deg = res6.steer_deg
                         if res6.doa_reading is not None:
                             self._last_doa = res6.doa_reading
                             now_d = time.monotonic()
@@ -2126,7 +2151,10 @@ class HardwareAudioController:
                         await abort_live_stt()
                     oww_buf.clear()
                     pre_roll.clear()
+                    pre_roll_6ch.clear()
                     speech_buf.clear()
+                    utterance_raw_6ch.clear()
+                    preroll_rebeamformed = False
                     reset_vad_stream(vad_provider)
                     in_speech = False
                     onset_hits = 0
@@ -2245,7 +2273,10 @@ class HardwareAudioController:
                                     await abort_live_stt()
                                 oww_buf.clear()
                                 pre_roll.clear()
+                                pre_roll_6ch.clear()
                                 speech_buf.clear()
+                                utterance_raw_6ch.clear()
+                                preroll_rebeamformed = False
                                 reset_vad_stream(vad_provider)
                                 in_speech = False
                                 onset_hits = 0
@@ -2421,15 +2452,53 @@ class HardwareAudioController:
                             barge_in_grace_frames = 14 if doa_barge_triggered else 0
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
-                            # On DOA barge-in, keep only the most recent ~180ms (6 frames) of pre_roll
-                            # to trim earlier playback-residual echo while preserving barge-in word onset.
-                            kept_pre = list(pre_roll)[-6:] if doa_barge_triggered else list(pre_roll)
-                            speech_buf = bytearray(b"".join(kept_pre))
-                            speech_buf.extend(frame)
+                            # On DOA barge-in with 6ch MVDR+PEM, retroactively re-beamform up to
+                            # `retro_frames` (~450ms) of raw 6ch pre-roll toward the newly locked
+                            # raw DOA angle using the frozen playback-adapted R_nn (rescues barge-in
+                            # first syllables while nulling playback echo).
+                            utterance_raw_6ch.clear()
+                            preroll_rebeamformed = False
+                            if (
+                                doa_barge_triggered
+                                and ch_mode == "6ch"
+                                and processor_6ch is not None
+                                and retro_frames > 0
+                                and hasattr(processor_6ch, "rebeamform_preroll")
+                            ):
+                                kept_6ch_frames = list(pre_roll_6ch)[-retro_frames:]
+                                kept_6ch_frames.append(raw_frame)
+                                kept_6ch = b"".join(kept_6ch_frames)
+                                utterance_raw_6ch.extend(kept_6ch)
+                                raw_steer = current_6ch_steer_deg
+                                if raw_steer is None:
+                                    raw_steer = getattr(processor_6ch, "last_active_raw_deg", None)
+                                rebeam = (
+                                    await asyncio.to_thread(
+                                        processor_6ch.rebeamform_preroll, kept_6ch, raw_steer
+                                    )
+                                    if raw_steer is not None
+                                    else b""
+                                )
+                                if rebeam:
+                                    speech_buf = bytearray(rebeam)
+                                    preroll_rebeamformed = True
+                                else:
+                                    kept_pre = list(pre_roll)[-6:]
+                                    speech_buf = bytearray(b"".join(kept_pre))
+                                    speech_buf.extend(frame)
+                            else:
+                                kept_pre = list(pre_roll)[-6:] if doa_barge_triggered else list(pre_roll)
+                                speech_buf = bytearray(b"".join(kept_pre))
+                                speech_buf.extend(frame)
+                                if ch_mode == "6ch":
+                                    utterance_raw_6ch.extend(b"".join(list(pre_roll_6ch)[-len(kept_pre) :]))
+                                    utterance_raw_6ch.extend(raw_frame)
                             self._set_state("speech_detected")
                     else:
                         onset_hits = 0
                         pre_roll.append(frame)
+                        if ch_mode == "6ch":
+                            pre_roll_6ch.append(raw_frame)
                     continue
 
                 vad_prob: float | None = None
@@ -2438,6 +2507,8 @@ class HardwareAudioController:
 
                 if not in_speech:
                     pre_roll.append(frame)
+                    if ch_mode == "6ch":
+                        pre_roll_6ch.append(raw_frame)
                     speech_hit = (
                         vad_prob >= silero_threshold if vad_prob is not None else (rms >= threshold)
                     )
@@ -2452,12 +2523,34 @@ class HardwareAudioController:
                             barge_in_grace_frames = 0
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
+                            utterance_raw_6ch.clear()
+                            preroll_rebeamformed = False
+                            if ch_mode == "6ch":
+                                utterance_raw_6ch.extend(b"".join(pre_roll_6ch))
                             speech_buf = bytearray(b"".join(pre_roll))
+                            if (
+                                ch_mode == "6ch"
+                                and processor_6ch is not None
+                                and retro_frames > 0
+                                and hasattr(processor_6ch, "rebeamform_preroll")
+                                and current_6ch_steer_deg is not None
+                                and utterance_raw_6ch
+                            ):
+                                rebeam = await asyncio.to_thread(
+                                    processor_6ch.rebeamform_preroll,
+                                    bytes(utterance_raw_6ch),
+                                    current_6ch_steer_deg,
+                                )
+                                if rebeam:
+                                    speech_buf = bytearray(rebeam)
+                                    preroll_rebeamformed = True
                             self._set_state("speech_detected")
                     else:
                         onset_hits = 0
                 else:
                     speech_buf.extend(frame)
+                    if ch_mode == "6ch":
+                        utterance_raw_6ch.extend(raw_frame)
                     is_silence_frame = (
                         vad_prob < silero_neg_threshold
                         if vad_prob is not None
@@ -2472,6 +2565,27 @@ class HardwareAudioController:
                         barge_in_grace_frames = 0
                         silence_frames = 0
                         active_speech_frames += 1
+
+                    # If utterance began before DOA locked (stale > hold_sec), retroactively re-beamform
+                    # the buffered 4ch pre-roll + onset frames as soon as fresh DOA locks and BEFORE live_stt starts.
+                    if (
+                        live_stt is None
+                        and not preroll_rebeamformed
+                        and ch_mode == "6ch"
+                        and processor_6ch is not None
+                        and retro_frames > 0
+                        and hasattr(processor_6ch, "rebeamform_preroll")
+                        and current_6ch_steer_deg is not None
+                        and utterance_raw_6ch
+                    ):
+                        rebeam = await asyncio.to_thread(
+                            processor_6ch.rebeamform_preroll,
+                            bytes(utterance_raw_6ch),
+                            current_6ch_steer_deg,
+                        )
+                        if rebeam:
+                            speech_buf = bytearray(rebeam)
+                            preroll_rebeamformed = True
 
                     # Start live streaming ASR once speech is sustained (~120ms) so WS handshake & upload
                     # overlap with the user's speech instead of waiting for end-of-utterance silence.
@@ -2496,11 +2610,38 @@ class HardwareAudioController:
 
                     if silence_frames >= silence_limit or len(speech_buf) >= max_speech_frames * FRAME_BYTES:
                         # Keep ~240ms of trailing audio so quiet final syllables aren't clipped.
-                        trim_bytes = max(0, silence_frames - tail_keep_frames) * FRAME_BYTES
+                        trim_frames = max(0, silence_frames - tail_keep_frames)
+                        trim_bytes = trim_frames * FRAME_BYTES
                         utterance_pcm = bytes(speech_buf[: len(speech_buf) - trim_bytes])
+                        trim_6ch_bytes = trim_frames * FRAME_BYTES * USB_6CH_CHANNELS
+                        utterance_6ch_pcm = (
+                            bytes(utterance_raw_6ch[: max(0, len(utterance_raw_6ch) - trim_6ch_bytes)])
+                            if ch_mode == "6ch" and utterance_raw_6ch
+                            else b""
+                        )
+                        if (
+                            live_stt is None
+                            and not preroll_rebeamformed
+                            and ch_mode == "6ch"
+                            and processor_6ch is not None
+                            and retro_frames > 0
+                            and hasattr(processor_6ch, "rebeamform_preroll")
+                            and current_6ch_steer_deg is not None
+                            and utterance_6ch_pcm
+                        ):
+                            rebeam = await asyncio.to_thread(
+                                processor_6ch.rebeamform_preroll,
+                                utterance_6ch_pcm,
+                                current_6ch_steer_deg,
+                            )
+                            if rebeam:
+                                utterance_pcm = rebeam
                         captured_active_frames = active_speech_frames
                         speech_buf.clear()
+                        utterance_raw_6ch.clear()
+                        preroll_rebeamformed = False
                         pre_roll.clear()
+                        pre_roll_6ch.clear()
                         reset_vad_stream(vad_provider)
                         in_speech = False
                         onset_hits = 0
@@ -2526,8 +2667,10 @@ class HardwareAudioController:
                                     )
                                     utterance_doa_reading = None
                                     if snap_doa is not None:
+                                        snap_copy = snap_doa.model_copy(deep=True)
+
                                         async def _return_cached_doa(
-                                            _r: ReSpeakerDoaReading = snap_doa.model_copy(deep=True),
+                                            _r: ReSpeakerDoaReading = snap_copy,
                                         ) -> ReSpeakerDoaReading:
                                             return _r
 
@@ -2545,6 +2688,8 @@ class HardwareAudioController:
                             item_wake_word = self._last_wake_word if use_oww else None
                             turn_live_stt = live_stt
                             live_stt = None
+                            stt_save_seq += 1
+                            utt_save_idx = stt_save_seq
                             stt_t = asyncio.create_task(
                                 _handle_captured_utterance(
                                     utterance_pcm,
@@ -2552,6 +2697,8 @@ class HardwareAudioController:
                                     item_wake_word,
                                     doa_read_task,
                                     turn_live_stt,
+                                    utterance_6ch_pcm,
+                                    utt_save_idx,
                                 ),
                                 name="respeaker-utterance-stt",
                             )

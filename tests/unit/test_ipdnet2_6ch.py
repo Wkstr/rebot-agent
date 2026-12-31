@@ -15,11 +15,11 @@ from rebot_agent.core.config import VoiceConfig
 from rebot_agent.voice.audio_io import FRAME_BYTES, HardwareAudioController, extract_6ch_channel_pcm16
 from rebot_agent.voice.ipdnet2_doa import (
     DEFAULT_67MM_MIC_POS,
+    SAMPLE_RATE,
+    SPEED_OF_SOUND,
     IPDnet2DoaStep,
     IPDnet2ONNXDoaEngine,
     ReSpeaker6ChProcessor,
-    SAMPLE_RATE,
-    SPEED_OF_SOUND,
     StreamingDelayAndSum,
     resolve_doa_model_path,
 )
@@ -409,6 +409,7 @@ def test_barge_cluster_rejects_jumping_angles_and_high_mse_accepts_wraparound() 
 
 def test_build_capture_cmd_uses_direct_alsa_arecord_for_6ch_hw(monkeypatch) -> None:
     import shutil
+
     from rebot_agent.voice.audio_io import _build_capture_cmd
 
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
@@ -1000,6 +1001,211 @@ async def test_save_stt_audio_persists_wav_and_manifest_per_session(monkeypatch,
         assert manifest_lines[0]["transcript"] == "你好测试"
         assert manifest_lines[1]["file"] == wav_files[1].name
         assert manifest_lines[1]["transcript"] == ""
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+
+
+def test_mvdr_pem_beamformer_preserves_target_and_nulls_directional_interferer() -> None:
+    """Verify StreamingMVDRBeamformer (S9c core) keeps ~0dB unity gain on target direction,
+    deeply suppresses directional interference after R_nn warmup, and supports stateless rebeamform_block.
+    """
+    from rebot_agent.voice.ipdnet2_doa import (
+        DEFAULT_67MM_MIC_POS,
+        SpeechGatedLinearAGC,
+        StreamingMVDRBeamformer,
+    )
+
+    def _plane_wave(mono: np.ndarray, azi_deg: float) -> np.ndarray:
+        spec = np.fft.rfft(mono)
+        freqs = np.fft.rfftfreq(len(mono), 1.0 / SAMPLE_RATE)
+        rad = np.deg2rad(azi_deg)
+        u = np.array([np.cos(rad), np.sin(rad), 0.0], dtype=np.float64)
+        tau = DEFAULT_67MM_MIC_POS.astype(np.float64) @ u / 343.0
+        ch4 = np.stack(
+            [np.fft.irfft(spec * np.exp(1j * 2.0 * np.pi * freqs * tau[m]), n=len(mono)) for m in range(4)],
+            axis=1,
+        )
+        return ch4.astype(np.float32)
+
+    bf = StreamingMVDRBeamformer(mic_pos=DEFAULT_67MM_MIC_POS, enable_pem=True, pem_floor=0.28)
+    rng = np.random.default_rng(7)
+    noise_src = rng.normal(0.0, 0.05, 32000).astype(np.float32)
+    t = np.arange(16000, dtype=np.float32) / SAMPLE_RATE
+    target_src = (0.06 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+
+    n4 = _plane_wave(noise_src, 135.0)
+    t4 = _plane_wave(target_src, 0.0)
+
+    # Warm up R_nn on pure 135-deg directional interferer
+    for off in range(0, 16000, 480):
+        bf.process(n4[off : off + 480], steer_deg=0.0, update_noise=True)
+
+    # Evaluate target unity pass-through and interferer attenuation
+    y_t = np.concatenate([bf.process(t4[off : off + 480], steer_deg=0.0, update_noise=False) for off in range(0, 14400, 480)])
+    y_n = np.concatenate([bf.process(n4[16000 + off : 16000 + off + 480], steer_deg=0.0, update_noise=False) for off in range(0, 14400, 480)])
+
+    t_gain_db = 20.0 * np.log10(np.sqrt(np.mean(y_t[2000:] ** 2)) / np.sqrt(np.mean(target_src[2000:14400] ** 2)))
+    n_atten_db = 20.0 * np.log10(np.sqrt(np.mean(y_n[2000:] ** 2)) / np.sqrt(np.mean(noise_src[18000:30400] ** 2)))
+    assert abs(t_gain_db) < 1.0
+    assert n_atten_db < -12.0
+
+    # Stateless rebeamform_block must match target length and suppress the interferer too
+    y_re = bf.rebeamform_block(t4[:7200] + n4[16000:23200], steer_deg=0.0)
+    assert y_re.shape == (7200,)
+    # Compare SNR of rebeamformed signal vs raw CH3 (mic 0)
+    in_corr = float(np.corrcoef(target_src[1000:6500], (t4 + n4[16000:32000])[1000:6500, 0])[0, 1])
+    out_corr = float(np.corrcoef(target_src[1000:6500], y_re[1000:6500])[0, 1])
+    assert out_corr > in_corr + 0.15
+
+    # SpeechGatedLinearAGC freezes gain during silence and stays strictly linear below knee
+    agc = SpeechGatedLinearAGC(target_rms=0.13, init_gain=4.5, max_gain=9.0, knee=0.72)
+    quiet_motor = rng.normal(0.0, 0.008, 480).astype(np.float32)
+    for _ in range(20):
+        agc.process(quiet_motor, speech_active=False)
+    assert agc.gain == pytest.approx(4.5)
+    small_sig = np.full(480, 0.05, dtype=np.float32)
+    out_lin = agc.apply_fixed(small_sig, gain=4.0)
+    assert np.allclose(out_lin, 0.20, atol=1e-5)  # strictly linear below knee=0.72
+
+
+def test_6ch_processor_default_mvdr_pem_and_rebeamform_preroll() -> None:
+    """Default `mvdr_pem` mode (S9c) preserves KWS D&S output untouched while enhancing speech_pcm
+    and supporting retroactive 4ch pre-roll re-beamforming.
+    """
+    eng = _FakeDoaEngine(active_rms_thresh=0.05, raw_azi_deg=0.0)
+    proc = ReSpeaker6ChProcessor(eng)
+    assert proc.speech_source == "mvdr_pem"
+    assert proc.speech_mvdr is not None
+
+    t = np.arange(1600, dtype=np.float32) / SAMPLE_RATE
+    tone = (np.sin(2.0 * np.pi * 700.0 * t) * 2600.0).astype(np.int16)
+    arr = np.zeros((1600, 6), dtype=np.int16)
+    arr[:, 2:6] = tone[:, None]
+    raw = arr.tobytes()
+
+    proc.process_frame(raw)
+    res = proc.process_frame(raw)
+    assert res.steer_deg == pytest.approx(0.0)
+    assert proc.last_active_raw_deg == pytest.approx(0.0)
+    speech_rms = float(np.sqrt(np.mean(np.frombuffer(res.speech_pcm, dtype=np.int16).astype(np.float32) ** 2)))
+    kws_rms = float(np.sqrt(np.mean(np.frombuffer(res.kws_pcm, dtype=np.int16).astype(np.float32) ** 2)))
+    assert speech_rms > kws_rms * 2.5
+
+    re = proc.rebeamform_preroll(raw, steer_deg=0.0)
+    assert len(re) == 1600 * 2
+    re_rms = float(np.sqrt(np.mean(np.frombuffer(re, dtype=np.int16).astype(np.float32) ** 2)))
+    assert re_rms > kws_rms * 2.5
+
+    # `ch1` mode returns empty bytes for rebeamform_preroll
+    proc_ch1 = ReSpeaker6ChProcessor(_FakeDoaEngine(active_rms_thresh=0.05), speech_source="ch1")
+    assert proc_ch1.rebeamform_preroll(raw, steer_deg=0.0) == b""
+
+
+@pytest.mark.asyncio
+async def test_6ch_retro_preroll_and_companion_6ch_wav_persistence(monkeypatch, tmp_path: Path) -> None:
+    """In 6ch mode, verify retroactive pre-roll re-beamforming is invoked once DOA locks and that
+    `save_stt_audio_enabled=True` persists both the mono STT WAV and companion raw `*_6ch.wav`.
+    """
+    import json
+    import wave
+
+    reader = asyncio.StreamReader()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = reader
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    eng = _FakeDoaEngine(active_rms_thresh=0.04, raw_azi_deg=90.0)
+    proc = ReSpeaker6ChProcessor(eng, speech_source="mvdr_pem", speech_gain=4.5, speech_hpf_hz=90.0)
+    rebeam_calls: list[tuple[int, float | None]] = []
+    orig_rebeam = proc.rebeamform_preroll
+
+    def spy_rebeam(raw_6ch: bytes, steer_deg: float | None = None) -> bytes:
+        rebeam_calls.append((len(raw_6ch), steer_deg))
+        return orig_rebeam(raw_6ch, steer_deg)
+
+    proc.rebeamform_preroll = spy_rebeam  # type: ignore[method-assign]
+
+    done = asyncio.Event()
+
+    async def fake_transcribe(_wav_bytes: bytes):
+        done.set()
+        return SimpleNamespace(text="把方块放到笔筒里")
+
+    async def fake_turn(_runtime, *, stt_result, **kwargs):
+        kwargs["on_reply"](stt_result.text, "好的")
+        return {"woken": True, "transcript": stt_result.text, "reply": "好的", "tts_chunks": []}
+
+    out_root = tmp_path / "stt_6ch_recs"
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=False,
+        audio_input_channel="6ch",
+        audio_6ch_speech_source="mvdr_pem",
+        audio_6ch_retro_preroll_ms=450,
+        doa_enabled=True,
+        hardware_playback_enabled=False,
+        save_stt_audio_enabled=True,
+        save_stt_audio_dir=str(out_root),
+    )
+    pipeline = SimpleNamespace(config=cfg, transcribe=fake_transcribe, process_voice_turn=fake_turn)
+    hw = HardwareAudioController(Mock(), processor_6ch_factory=lambda _c: proc)
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "sess_6ch_s9c", input_channel="6ch")
+    )
+
+    def _chunk_6ch(amp: int, n_frames: int) -> bytes:
+        n_samp = (FRAME_BYTES // 2) * n_frames
+        arr = np.zeros((n_samp, 6), dtype=np.int16)
+        if amp > 0:
+            t = np.arange(n_samp, dtype=np.float32) / SAMPLE_RATE
+            sig = (np.sin(2.0 * np.pi * 650.0 * t) * amp).astype(np.int16)
+            arr[:, 2:6] = sig[:, None]
+        return arr.tobytes()
+
+    try:
+        # 10 frames silence warmup + 16 frames speech (~480ms, triggers DOA + VAD) + 14 frames silence
+        reader.feed_data(_chunk_6ch(0, 10) + _chunk_6ch(2500, 16) + _chunk_6ch(0, 14))
+        await asyncio.wait_for(done.wait(), timeout=3.0)
+        await asyncio.sleep(0.15)
+
+        assert len(rebeam_calls) >= 1
+        assert rebeam_calls[0][1] == pytest.approx(90.0)
+
+        session_dir = Path(hw._stt_recording_dir)
+        manifest = [
+            json.loads(line)
+            for line in (session_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(manifest) == 1
+        assert manifest[0]["speech_source"] == "mvdr_pem"
+        assert "file_6ch" in manifest[0]
+        raw6_wav = session_dir / manifest[0]["file_6ch"]
+        assert raw6_wav.is_file()
+        with wave.open(str(raw6_wav), "rb") as wf:
+            assert wf.getnchannels() == 6
+            assert wf.getframerate() == SAMPLE_RATE
+            assert wf.getsampwidth() == 2
     finally:
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):

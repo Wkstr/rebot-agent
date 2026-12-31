@@ -289,10 +289,12 @@ class VoiceConfig(BaseModel):
     stt_api_key_ref: str = "VOICE_STT_API_KEY"
     tts_api_key_ref: str = "VOICE_TTS_API_KEY"
     audio_input_device: str = "auto"
-    audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH3..6->IPDnet2 DOA + D&S->KWS & VAD/STT)
-    audio_6ch_speech_source: str = "ds"  # ds (4-mic IPDnet2 D&S + soft gain) | ch1 (XVF3800 8,0 processed)
-    audio_6ch_speech_gain: float = Field(default=3.5, ge=0.5, le=12.0)
-    audio_6ch_speech_hpf_hz: float = Field(default=120.0, ge=0.0, le=400.0)
+    audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH3..6->IPDnet2 DOA + D&S->KWS + MVDR+PEM->VAD/STT)
+    audio_6ch_speech_source: str = "mvdr_pem"  # mvdr_pem (S9c: MVDR+PEM+linear AGC+retro 4ch) | mvdr | ds (legacy D&S+tanh) | ch1 (XVF3800 8,0)
+    audio_6ch_speech_gain: float = Field(default=4.5, ge=0.5, le=12.0)
+    audio_6ch_speech_hpf_hz: float = Field(default=90.0, ge=0.0, le=400.0)
+    audio_6ch_pem_floor: float = Field(default=0.28, ge=0.05, le=1.0)
+    audio_6ch_retro_preroll_ms: int = Field(default=450, ge=0, le=1000)
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)

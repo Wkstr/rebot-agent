@@ -1,10 +1,13 @@
-"""Zero-PyTorch streaming 67mm IPDnet2 ONNX DoA engine & 4-mic Delay-and-Sum beamformer.
+"""Zero-PyTorch streaming 67mm IPDnet2 ONNX DoA engine, MVDR+PEM beamformer, and D&S KWS splitter.
 
 Designed for ReSpeaker XVF3800 6-channel full-duplex capture (16 kHz, s16le):
-  - CH1 (idx 0): (8, 0) XVF3800 processed beam (NS + AEC + AES + AGC) -> Silero VAD + STT
+  - CH1 (idx 0): (8, 0) XVF3800 processed beam (NS + AEC + AES + AGC, optional fallback)
   - CH2 (idx 1): (5, 0) Aligned far-end playback reference (MUX_FAR_END_SYSDELAY)
-  - CH3..CH6 (idx 2..5): (7, 0..3) 4-mic linear AEC residuals -> IPDnet2 ONNX DoA (100 ms)
-    + Frequency-domain Delay-and-Sum beamformer (~0.2 ms) -> LiveKit KWS (80 ms)
+  - CH3..CH6 (idx 2..5): (7, 0..3) 4-mic linear AEC residuals ->
+      * IPDnet2 ONNX DoA (100 ms)
+      * Delay-and-Sum beamformer -> LiveKit KWS (80 ms, un-AGC'd reference scale)
+      * Diagonal-loaded MVDR (online R_nn) + Phase-Coherence Soft Mask (PEM)
+        + 90 Hz HPF + Speech-Gated Linear AGC + 4ch Retroactive Pre-roll -> Silero VAD & Cloud STT
 """
 
 from __future__ import annotations
@@ -408,6 +411,263 @@ class _StreamingBiquadHPF:
         return y
 
 
+class SpeechGatedLinearAGC:
+    """Speech-gated slow linear AGC + transparent soft-knee limiter (linear below -2.8 dBFS).
+
+    Avoids sample-wise `tanh` harmonic distortion on normal speech while freezing gain during
+    non-speech frames so mechanical arm motor noise is never pumped up during silence.
+    """
+
+    def __init__(
+        self,
+        *,
+        target_rms: float = 0.13,
+        min_gain: float = 1.0,
+        max_gain: float = 9.0,
+        init_gain: float = 4.5,
+        attack_alpha: float = 0.12,
+        release_alpha: float = 0.025,
+        knee: float = 0.72,
+    ) -> None:
+        self.target_rms = float(target_rms)
+        self.min_gain = float(min_gain)
+        self.max_gain = max(self.min_gain, float(max_gain))
+        self.init_gain = float(np.clip(init_gain, self.min_gain, self.max_gain))
+        self.attack_alpha = float(attack_alpha)
+        self.release_alpha = float(release_alpha)
+        self.knee = float(knee)
+        self.gain = self.init_gain
+        self._noise_rms = 0.005
+
+    def reset(self) -> None:
+        self.gain = self.init_gain
+        self._noise_rms = 0.005
+
+    def apply_fixed(self, x: np.ndarray, gain: float | None = None) -> np.ndarray:
+        """Apply gain + transparent soft-knee limiter without mutating adaptive AGC state."""
+        if len(x) == 0:
+            return x
+        g = self.gain if gain is None else float(gain)
+        y = (x * g).astype(np.float32, copy=True)
+        abs_y = np.abs(y)
+        over = abs_y > self.knee
+        if np.any(over):
+            headroom = 0.98 - self.knee
+            excess = (abs_y[over] - self.knee) / headroom
+            y[over] = np.sign(y[over]) * (self.knee + headroom * np.tanh(excess))
+        return y
+
+    def process(self, x: np.ndarray, *, speech_active: bool) -> np.ndarray:
+        if len(x) == 0:
+            return x
+        rms = float(np.sqrt(np.mean(x * x))) + 1e-7
+        if not speech_active:
+            self._noise_rms = 0.96 * self._noise_rms + 0.04 * rms
+        elif rms > max(self._noise_rms * 1.4, 0.004):
+            desired = float(np.clip(self.target_rms / rms, self.min_gain, self.max_gain))
+            alpha = self.attack_alpha if desired < self.gain else self.release_alpha
+            self.gain = (1.0 - alpha) * self.gain + alpha * desired
+        return self.apply_fixed(x, self.gain)
+
+
+class StreamingMVDRBeamformer:
+    """Causal 4-mic STFT MVDR beamformer with online R_nn, WNG protection, and optional PEM soft mask.
+
+    On the 67mm ReSpeaker XVF3800 array, arm motor noise and nonlinear loudspeaker residual echo are
+    strongly low-rank (84-98% energy in top-2 spatial eigenmodes) and CH6 often runs +3.5-4.6 dB hotter.
+    Updating the 4x4 noise spatial covariance R_nn on non-speech frames lets diagonal-loaded MVDR place
+    deep distortionless spatial nulls on both interferers while preserving unity gain toward the speaker.
+    """
+
+    def __init__(
+        self,
+        mic_pos: np.ndarray = DEFAULT_67MM_MIC_POS,
+        *,
+        fs: int = SAMPLE_RATE,
+        nfft: int = 512,
+        hop: int = 256,
+        speed: float = SPEED_OF_SOUND,
+        rnn_alpha: float = 0.96,
+        diag_load_low: float = 0.06,
+        diag_load_high: float = 0.025,
+        wng_max_norm2: float = 2.8,
+        enable_pem: bool = True,
+        pem_floor: float = 0.28,
+        pem_power: float = 0.65,
+        pem_min_hz: float = 380.0,
+    ) -> None:
+        self.mic_pos = mic_pos.astype(np.float64)
+        self.n_mics = self.mic_pos.shape[0]
+        self.fs = fs
+        self.nfft = nfft
+        self.hop = hop
+        self.n_bins = nfft // 2 + 1
+        self.rnn_alpha = float(rnn_alpha)
+        self.wng_max_norm2 = float(wng_max_norm2)
+        self.enable_pem = bool(enable_pem)
+        self.pem_floor = float(np.clip(pem_floor, 0.05, 1.0))
+        self.pem_power = float(pem_power)
+
+        n = np.arange(nfft, dtype=np.float64)
+        self.win = (0.5 - 0.5 * np.cos(2.0 * np.pi * n / nfft)).astype(np.float32)
+        self._win_col = self.win[:, None]
+        self.freqs = np.fft.rfftfreq(nfft, d=1.0 / fs)
+
+        # Array propagation steering vector a(f, theta) = exp(+j * 2*pi*f * (u·p_m)/c)
+        azi_rad = np.deg2rad(np.arange(360, dtype=np.float64))
+        u_vecs = np.stack([np.cos(azi_rad), np.sin(azi_rad), np.zeros_like(azi_rad)], axis=-1)
+        proj = np.einsum("gd,md->gm", u_vecs, self.mic_pos) / speed
+        phase = 2.0 * np.pi * self.freqs[None, :, None] * proj[:, None, :]
+        self.a_vec = np.exp(1j * phase).astype(np.complex64)  # (360, F, 4)
+
+        self._diag_load = np.where(self.freqs < 400.0, diag_load_low, diag_load_high).astype(np.float32)
+        self._pem_mask_bins = self.freqs >= float(pem_min_hz)
+        self._eye4 = np.eye(self.n_mics, dtype=np.complex64)[None, :, :]
+        self.reset()
+
+    def reset(self) -> None:
+        self._in_buf4 = np.zeros((self.hop, self.n_mics), dtype=np.float32)
+        self._ola_tail = np.zeros(self.hop, dtype=np.float32)
+        self._out_buf = np.zeros(self.hop, dtype=np.float32)
+        self._rnn = (np.eye(self.n_mics, dtype=np.complex64)[None, :, :] * 1e-6).repeat(self.n_bins, axis=0)
+        self._rnn_count = 0
+        self._w_smooth: np.ndarray | None = None
+        self._pem_coh_smooth = np.ones(self.n_bins, dtype=np.float32)
+
+    def _solve_mvdr_conj(self, steer_deg: float | None, rnn: np.ndarray, rnn_count: int) -> np.ndarray:
+        """Compute conjugate MVDR weights w^H of shape (F, 4) satisfying w^H a = 1."""
+        if steer_deg is None:
+            # Before DOA locks, inverse-variance weighting suppresses hotter channels (e.g. CH6)
+            diag_var = np.real(np.diagonal(rnn, axis1=1, axis2=2)) + 1e-9
+            inv_v = 1.0 / diag_var
+            return (inv_v / np.sum(inv_v, axis=1, keepdims=True)).astype(np.complex64)
+
+        deg_idx = int(round(float(steer_deg))) % 360
+        a = self.a_vec[deg_idx]  # (F, 4)
+        if rnn_count < 8:
+            return (np.conj(a) / float(self.n_mics)).astype(np.complex64)
+
+        tr = np.real(np.trace(rnn, axis1=1, axis2=2)).astype(np.float32)
+        load = (self._diag_load * (tr / float(self.n_mics)) + 1e-9)[:, None, None]
+        R_reg = rnn + load * self._eye4
+        z = np.linalg.solve(R_reg, a[:, :, None])[..., 0]
+        denom = np.maximum(np.real(np.sum(np.conj(a) * z, axis=1, keepdims=True)), 1e-12)
+        w = z / denom
+
+        # White Noise Gain (WNG) clamp: pull back toward D&S if ||w||^2 exceeds limit
+        norm2 = np.sum(np.abs(w) ** 2, axis=1, keepdims=True)
+        excess = norm2 > self.wng_max_norm2
+        if np.any(excess):
+            w_ds = a / float(self.n_mics)
+            ratio = np.sqrt(self.wng_max_norm2 / np.maximum(norm2, 1e-9))
+            w = np.where(excess, ratio * w + (1.0 - ratio) * w_ds, w)
+            g = np.sum(np.conj(w) * a, axis=1, keepdims=True)
+            w = w / np.where(np.abs(g) > 1e-9, np.conj(g), 1.0)
+        return np.conj(w).astype(np.complex64)
+
+    def process(
+        self,
+        raw4_f32: np.ndarray,
+        *,
+        steer_deg: float | None,
+        update_noise: bool,
+    ) -> np.ndarray:
+        """Process `(L, 4)` float32 audio and return exact `(L,)` float32 MVDR(+PEM) mono audio."""
+        n_in = len(raw4_f32)
+        if n_in == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        self._in_buf4 = np.concatenate([self._in_buf4, raw4_f32.astype(np.float32, copy=False)], axis=0)
+        produced: list[np.ndarray] = []
+
+        while len(self._in_buf4) >= self.nfft:
+            frame4 = self._in_buf4[: self.nfft] * self._win_col
+            X = np.fft.rfft(frame4, axis=0).astype(np.complex64)  # (F, 4)
+
+            if update_noise:
+                cov = np.einsum("fi,fj->fij", X, np.conj(X))
+                if self._rnn_count == 0:
+                    self._rnn = cov.copy()
+                else:
+                    a_eff = min(self.rnn_alpha, self._rnn_count / (self._rnn_count + 1.0))
+                    self._rnn = a_eff * self._rnn + (1.0 - a_eff) * cov
+                self._rnn_count += 1
+
+            w_new = self._solve_mvdr_conj(steer_deg, self._rnn, self._rnn_count)
+            self._w_smooth = w_new.copy() if self._w_smooth is None else (0.65 * self._w_smooth + 0.35 * w_new)
+            Y = np.sum(X * self._w_smooth, axis=1)
+
+            if self.enable_pem and steer_deg is not None:
+                deg_idx = int(round(float(steer_deg))) % 360
+                aligned = X * np.conj(self.a_vec[deg_idx])
+                coh_num = np.abs(np.sum(aligned, axis=1)) ** 2
+                coh_den = float(self.n_mics) * np.sum(np.abs(aligned) ** 2, axis=1) + 1e-12
+                coh = np.clip(coh_num / coh_den, 0.0, 1.0).astype(np.float32)
+                self._pem_coh_smooth = 0.55 * self._pem_coh_smooth + 0.45 * coh
+                g_pem = np.where(
+                    self._pem_mask_bins,
+                    np.maximum(self.pem_floor, np.power(self._pem_coh_smooth, self.pem_power)),
+                    1.0,
+                )
+                Y = Y * g_pem
+
+            y_frame = np.fft.irfft(Y, n=self.nfft).astype(np.float32)
+            produced.append(self._ola_tail + y_frame[: self.hop])
+            self._ola_tail = y_frame[self.hop :].copy()
+            self._in_buf4 = self._in_buf4[self.hop :]
+
+        if produced:
+            self._out_buf = np.concatenate([self._out_buf, *produced], axis=0)
+        out = self._out_buf[:n_in].copy()
+        self._out_buf = self._out_buf[n_in:]
+        return out
+
+    def rebeamform_block(self, raw4_f32: np.ndarray, steer_deg: float) -> np.ndarray:
+        """Statelessly re-beamform a buffered 4ch pre-roll block using the current frozen R_nn
+        and a newly locked target `steer_deg`, without mutating live streaming STFT state.
+        """
+        n_in = len(raw4_f32)
+        if n_in == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        w_conj = self._solve_mvdr_conj(steer_deg, self._rnn, self._rnn_count)
+        deg_idx = int(round(float(steer_deg))) % 360
+        a_conj = np.conj(self.a_vec[deg_idx])
+
+        # Pad front/back by `hop` so exact 50%-overlap COLA covers every sample in [0, n_in)
+        pad_tail = (self.hop - (n_in % self.hop)) % self.hop + self.hop
+        padded = np.concatenate(
+            [
+                np.zeros((self.hop, self.n_mics), dtype=np.float32),
+                raw4_f32.astype(np.float32, copy=False),
+                np.zeros((pad_tail, self.n_mics), dtype=np.float32),
+            ],
+            axis=0,
+        )
+        out = np.zeros(len(padded), dtype=np.float32)
+        pem_coh = np.ones(self.n_bins, dtype=np.float32)
+
+        for start in range(0, len(padded) - self.nfft + 1, self.hop):
+            frame4 = padded[start : start + self.nfft] * self._win_col
+            X = np.fft.rfft(frame4, axis=0).astype(np.complex64)
+            Y = np.sum(X * w_conj, axis=1)
+            if self.enable_pem:
+                aligned = X * a_conj
+                coh_num = np.abs(np.sum(aligned, axis=1)) ** 2
+                coh_den = float(self.n_mics) * np.sum(np.abs(aligned) ** 2, axis=1) + 1e-12
+                coh = np.clip(coh_num / coh_den, 0.0, 1.0).astype(np.float32)
+                pem_coh = 0.55 * pem_coh + 0.45 * coh
+                g_pem = np.where(
+                    self._pem_mask_bins,
+                    np.maximum(self.pem_floor, np.power(pem_coh, self.pem_power)),
+                    1.0,
+                )
+                Y = Y * g_pem
+            out[start : start + self.nfft] += np.fft.irfft(Y, n=self.nfft).astype(np.float32)
+
+        return out[self.hop : self.hop + n_in].copy()
+
+
 @dataclass(slots=True)
 class Frame6ChResult:
     speech_pcm: bytes
@@ -421,7 +681,11 @@ class Frame6ChResult:
 
 
 class ReSpeaker6ChProcessor:
-    """Unified 6-channel soft-splitter: CH3..6 -> IPDnet2 DOA + D&S -> KWS & VAD/STT (or CH1)."""
+    """Unified 6-channel soft-splitter:
+    - CH3..6 -> IPDnet2 ONNX DOA + D&S -> KWS
+    - CH3..6 -> MVDR(R_nn) + PEM + 90Hz HPF + Speech-Gated Linear AGC (default `mvdr_pem`) -> VAD/STT
+      (also supports `mvdr`, legacy `ds` + tanh, or `ch1` onboard processed beam).
+    """
 
     def __init__(
         self,
@@ -431,9 +695,10 @@ class ReSpeaker6ChProcessor:
         angle_offset_deg: float = 0.0,
         flip_sign: bool = False,
         mse_thresh: float | None = None,
-        speech_source: str = "ds",
-        speech_gain: float = 3.5,
-        speech_hpf_hz: float = 120.0,
+        speech_source: str = "mvdr_pem",
+        speech_gain: float = 4.5,
+        speech_hpf_hz: float = 90.0,
+        pem_floor: float = 0.28,
     ) -> None:
         self.doa_engine = doa_engine
         self.beamformer = StreamingDelayAndSum(mic_pos=doa_engine.mic_pos)
@@ -441,16 +706,34 @@ class ReSpeaker6ChProcessor:
         self.angle_offset_deg = float(angle_offset_deg)
         self.flip_sign = bool(flip_sign)
         self.mse_thresh = mse_thresh
-        src = str(speech_source or "ds").strip().lower()
-        self.speech_source = "ch1" if src == "ch1" else "ds"
+        src = str(speech_source or "mvdr_pem").strip().lower()
+        if src not in ("mvdr_pem", "mvdr", "ds", "ch1"):
+            src = "mvdr_pem"
+        self.speech_source = src
         self.speech_gain = max(0.5, min(12.0, float(speech_gain)))
         self.speech_hpf = _StreamingBiquadHPF(cutoff_hz=speech_hpf_hz, fs=float(SAMPLE_RATE))
+        self.speech_mvdr: StreamingMVDRBeamformer | None = (
+            StreamingMVDRBeamformer(
+                mic_pos=doa_engine.mic_pos,
+                enable_pem=(src == "mvdr_pem"),
+                pem_floor=pem_floor,
+            )
+            if src in ("mvdr_pem", "mvdr")
+            else None
+        )
+        self.speech_agc = SpeechGatedLinearAGC(
+            target_rms=0.13,
+            min_gain=1.0,
+            max_gain=max(9.0, self.speech_gain),
+            init_gain=self.speech_gain,
+        )
 
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
         self._recent_steps: deque[tuple[float, float, bool]] = deque(maxlen=12)
         self._last_active_raw_deg: float | None = None
         self._last_active_mono: float = 0.0
+        self._samples_since_speech: int = SAMPLE_RATE  # starts ready for initial R_nn warmup
         self._smoothed_raw_deg: float | None = None
         self._smoothed_adj_deg: float | None = None
         self._smooth_alpha: float = 0.35
@@ -460,6 +743,10 @@ class ReSpeaker6ChProcessor:
     @property
     def doa_speech_streak(self) -> int:
         return self._doa_speech_streak
+
+    @property
+    def last_active_raw_deg(self) -> float | None:
+        return self._last_active_raw_deg
 
     @property
     def last_reading(self) -> ReSpeakerDoaReading | None:
@@ -541,16 +828,58 @@ class ReSpeaker6ChProcessor:
     def reset(self) -> None:
         self.doa_engine.reset_state()
         self.beamformer.reset()
+        if self.speech_mvdr is not None:
+            self.speech_mvdr.reset()
         self.speech_hpf.reset()
+        self.speech_agc.reset()
         self._doa_buf = np.zeros((0, 4), dtype=np.float32)
         self._doa_speech_streak = 0
         self._recent_steps.clear()
         self._last_active_raw_deg = None
         self._last_active_mono = 0.0
+        self._samples_since_speech = SAMPLE_RATE
         self._smoothed_raw_deg = None
         self._smoothed_adj_deg = None
         self._last_step = None
         self._last_reading = None
+
+    def rebeamform_preroll(
+        self,
+        raw_6ch_pcm16: bytes,
+        steer_deg: float | None = None,
+    ) -> bytes:
+        """Retroactively re-beamform buffered raw 6ch pre-roll audio toward a locked raw DOA angle.
+
+        Eliminates unsteered onset audio (when speech starts after >1.5s silence or during DOA
+        barge-in) using the frozen pre-utterance MVDR R_nn + PEM + HPF + current AGC gain.
+        Returns empty bytes when re-beamforming is not applicable (e.g. `ch1` or no DOA yet).
+        """
+        if self.speech_source == "ch1":
+            return b""
+        use_steer = self._last_active_raw_deg if steer_deg is None else float(steer_deg)
+        if use_steer is None:
+            return b""
+        usable = (len(raw_6ch_pcm16) // (USB_6CH_CHANNELS * 2)) * (USB_6CH_CHANNELS * 2)
+        if usable <= 0:
+            return b""
+
+        arr = np.frombuffer(raw_6ch_pcm16[:usable], dtype=np.int16).reshape(-1, USB_6CH_CHANNELS)
+        raw4_f32 = arr[:, list(RAW_MIC_INDICES)].astype(np.float32) / 32768.0
+
+        local_hpf = _StreamingBiquadHPF(cutoff_hz=self.speech_hpf.cutoff_hz, fs=float(SAMPLE_RATE))
+        if self.speech_mvdr is not None:
+            bf_f32 = self.speech_mvdr.rebeamform_block(raw4_f32, use_steer)
+            clean_f32 = local_hpf.process(bf_f32)
+            speech_f32 = self.speech_agc.apply_fixed(clean_f32)
+        else:
+            # Legacy `ds` mode retroactive pass with a fresh stateless D&S beamformer
+            local_ds = StreamingDelayAndSum(mic_pos=self.doa_engine.mic_pos)
+            bf_f32 = local_ds.process(raw4_f32, use_steer)
+            clean_f32 = local_hpf.process(bf_f32)
+            speech_f32 = np.tanh(clean_f32 * self.speech_gain).astype(np.float32)
+
+        speech_i16 = np.round(np.clip(speech_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+        return speech_i16.tobytes()
 
     @staticmethod
     def _circular_ema(prev_deg: float | None, new_deg: float, alpha: float) -> float:
@@ -645,9 +974,27 @@ class ReSpeaker6ChProcessor:
         if self._last_active_raw_deg is not None and (now_mono - self._last_active_mono) <= self.hold_sec:
             steer_deg = self._last_active_raw_deg
 
+        speech_now = bool(self._last_step is not None and self._last_step.speech_detected)
+        if speech_now:
+            self._samples_since_speech = 0
+        else:
+            self._samples_since_speech = min(SAMPLE_RATE * 10, self._samples_since_speech + len(raw4_f32))
+        # Freeze R_nn during active speech + 150ms hangover so target speech never leaks into noise covariance
+        safe_noise_update = (not speech_now) and (self._samples_since_speech >= int(0.15 * SAMPLE_RATE))
+
         kws_f32 = self.beamformer.process(raw4_f32, steer_deg)
         kws_i16 = np.round(np.clip(kws_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
-        if self.speech_source == "ds":
+        if self.speech_mvdr is not None:
+            mvdr_f32 = self.speech_mvdr.process(
+                raw4_f32,
+                steer_deg=steer_deg,
+                update_noise=safe_noise_update,
+            )
+            speech_clean = self.speech_hpf.process(mvdr_f32)
+            speech_f32 = self.speech_agc.process(speech_clean, speech_active=speech_now)
+            speech_i16 = np.round(np.clip(speech_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+            speech_pcm = speech_i16.tobytes()
+        elif self.speech_source == "ds":
             speech_clean = self.speech_hpf.process(kws_f32)
             speech_f32 = np.tanh(speech_clean * self.speech_gain)
             speech_i16 = np.round(np.clip(speech_f32, -1.0, 1.0) * 32767.0).astype(np.int16)

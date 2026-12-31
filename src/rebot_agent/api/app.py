@@ -163,6 +163,8 @@ class VoiceConfigUpdateBody(BaseModel):
     audio_6ch_speech_source: str | None = None
     audio_6ch_speech_gain: float | None = Field(default=None, ge=0.5, le=12.0)
     audio_6ch_speech_hpf_hz: float | None = Field(default=None, ge=0.0, le=400.0)
+    audio_6ch_pem_floor: float | None = Field(default=None, ge=0.05, le=1.0)
+    audio_6ch_retro_preroll_ms: int | None = Field(default=None, ge=0, le=1000)
     audio_output_device: str | None = None
     hardware_playback_enabled: bool | None = None
     playback_volume_percent: int | None = Field(default=None, ge=0, le=100)
@@ -981,6 +983,16 @@ def create_app(
             or updated.audio_input_channel != prev_cfg.audio_input_channel
             or updated.doa_provider != prev_cfg.doa_provider
             or updated.doa_onnx_model_path != prev_cfg.doa_onnx_model_path
+            or (
+                updated.audio_input_channel == "6ch"
+                and (
+                    updated.audio_6ch_speech_source != prev_cfg.audio_6ch_speech_source
+                    or updated.audio_6ch_speech_gain != prev_cfg.audio_6ch_speech_gain
+                    or updated.audio_6ch_speech_hpf_hz != prev_cfg.audio_6ch_speech_hpf_hz
+                    or updated.audio_6ch_pem_floor != prev_cfg.audio_6ch_pem_floor
+                    or updated.audio_6ch_retro_preroll_ms != prev_cfg.audio_6ch_retro_preroll_ms
+                )
+            )
         ):
             active_sess = audio_hw._session_id or "respeaker_live"
             try:
